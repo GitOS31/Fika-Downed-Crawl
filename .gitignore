@@ -1,0 +1,11 @@
+# .NET build artifacts
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+.vscode/
+*.log
+*.zip
