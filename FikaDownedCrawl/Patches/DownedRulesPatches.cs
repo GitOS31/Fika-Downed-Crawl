@@ -1,20 +1,19 @@
 using System.Reflection;
 using EFT;
+using EFT.Ballistics;
+using EFT.UI;
 using Fika.Core.Main.ClientClasses;
 using Fika.Core.Main.Players;
 using FikaDownedCrawl.Managers;
 using HarmonyLib;
 using SPTushonka.Reflection.Patching;
+using UnityEngine;
 
 namespace FikaDownedCrawl.Patches;
 
 /// <summary>
-/// Enforces user-configured DBNO rules on human Fika players (ClientHealthController only runs
-/// on human players, so PvE AI bots are never downed):
-/// - Always enabled when mod is enabled
-/// - Instant kill ONLY on headshots (unless GrenadeInstantKill is also toggled on)
-/// - Configurable max revives, revive duration, bleedout timer, and solo testing toggle
-/// - Allows lethal execution after the 15s AI grace period expires
+/// Enforces DBNO rules, enables Fika's Revive interaction even when server ReviveConfig.Enabled is false,
+/// and routes bullet/explosion/melee hits on downed players into real DBNO health so downed players can be finished off.
 /// </summary>
 public static class DownedRulesPatches
 {
@@ -22,8 +21,84 @@ public static class DownedRulesPatches
     private static readonly FieldInfo BledOutField = AccessTools.Field(typeof(ClientHealthController), "_bledOut");
     private static readonly FieldInfo RevivesField = AccessTools.Field(typeof(ClientHealthController), "_revives");
     private static readonly MethodInfo CanBeRevivedMethod = AccessTools.Method(typeof(ClientHealthController), "CanBeRevivedByOtherPlayer");
-    private static readonly MethodInfo DownedSetter = AccessTools.PropertySetter(typeof(ClientHealthController), nameof(ClientHealthController.Downed));
     private static readonly MethodInfo LatestDamageInfoGetter = AccessTools.PropertyGetter(typeof(FikaPlayer), "LatestDamageInfo");
+
+    private static readonly Type ReviveType = AccessTools.TypeByName("Fika.Core.Main.Components.ReviveInteractable");
+    private static readonly MethodInfo ReviveGetActionsMethod = AccessTools.Method(ReviveType, "GetActions", [typeof(GamePlayerOwner)]);
+
+    private static float _lastLocalBulletShotTime = -999f;
+
+    /// <summary>
+    /// CRITICAL FIX: Fika only enables its own InteractionContextHelper_GetAvailableActions_Patch when the
+    /// Fika server has ReviveConfig.Enabled = true. By hooking InteractionContextHelper.GetAvailableActions here,
+    /// teammates ALWAYS get the "[F] Revive <Name>" interaction prompt without needing server config changes!
+    /// </summary>
+    public sealed class InteractionContextHelperReviveActionsPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(
+                typeof(InteractionContextHelper),
+                nameof(InteractionContextHelper.GetAvailableActions),
+                [typeof(GamePlayerOwner), typeof(IInteractive)]
+            );
+
+        [PatchPrefix]
+        public static bool Prefix(GamePlayerOwner owner, IInteractive interactive, ref AvailableInteractionState __result)
+        {
+            if (!ModConfig.Enabled.Value || interactive == null || ReviveType == null || ReviveGetActionsMethod == null)
+            {
+                return true;
+            }
+
+            object target = null;
+            if (ReviveType.IsInstanceOfType(interactive))
+            {
+                target = interactive;
+            }
+            else if (interactive is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase il2cppObj && il2cppObj.Pointer != IntPtr.Zero)
+            {
+                var pooled = Il2CppInterop.Runtime.Runtime.Il2CppObjectPool.Get<UnityEngine.Object>(il2cppObj.Pointer);
+                if (pooled != null && ReviveType.IsInstanceOfType(pooled))
+                {
+                    target = pooled;
+                }
+            }
+
+            if (target == null)
+            {
+                return true;
+            }
+
+            __result = ReviveGetActionsMethod.Invoke(target, [owner]) as AvailableInteractionState;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Mirrors Fika's DeadBodiesController_AddBody_Patch so downed players aren't added as dead corpses
+    /// even when the Fika server has ReviveConfig.Enabled = false.
+    /// </summary>
+    public sealed class DeadBodiesControllerIgnoreDownedPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(DeadBodiesController), nameof(DeadBodiesController.AddBody), [typeof(IPlayer)]);
+
+        [PatchPrefix]
+        public static bool Prefix(IPlayer player)
+        {
+            if (!ModConfig.Enabled.Value)
+            {
+                return true;
+            }
+
+            if (player is FikaPlayer fp && fp.Downed)
+            {
+                return false;
+            }
+
+            return true;
+        }
+    }
 
     public sealed class ReviveEnabledPatch : ModulePatch
     {
@@ -82,7 +157,6 @@ public static class DownedRulesPatches
                 }
             }
 
-            // Any non-headshot lethal damage enters downed state
             __result = false;
             return false;
         }
@@ -146,8 +220,6 @@ public static class DownedRulesPatches
 
     public sealed class ReviveTimePatch : ModulePatch
     {
-        private static readonly Type ReviveType = AccessTools.TypeByName("Fika.Core.Main.Components.ReviveInteractable");
-
         protected override MethodBase GetTargetMethod() =>
             AccessTools.PropertyGetter(ReviveType, "ReviveTime");
 
@@ -162,34 +234,156 @@ public static class DownedRulesPatches
     }
 
     /// <summary>
-    /// If a downed player takes lethal damage AFTER the 15s AI grace period expires,
-    /// allow the kill to finish them off cleanly instead of being stuck invincible.
+    /// CRITICAL FIX FOR IMMORTALITY (Remote shots & Host AI shots on downed teammates):
+    /// Fika's ObservedPlayer.ApplyShot bails immediately when HealthController.IsAlive == false.
+    /// When a downed ObservedPlayer is shot (by a player anytime, or by AI after the 15s grace period),
+    /// play hit feedback and relay a DownedDamagePacket so they actually take DBNO HP damage and die!
     /// </summary>
-    public sealed class AllowFinishKillAfterGracePatch : ModulePatch
+    public sealed class ObservedPlayerApplyShotDownedPatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod() =>
-            AccessTools.Method(typeof(ClientHealthController), nameof(ClientHealthController.Kill));
+            AccessTools.Method(typeof(ObservedPlayer), nameof(ObservedPlayer.ApplyShot));
 
         [PatchPrefix]
-        public static void Prefix(ClientHealthController __instance)
+        public static bool Prefix(
+            ObservedPlayer __instance,
+            DamageInfo damageInfo,
+            EBodyPart bodyPartType,
+            ref PlayerHitInfo __result)
         {
-            if (!ModConfig.Enabled.Value || !ModConfig.AllowAiFinishAfterGrace.Value)
+            if (!ModConfig.Enabled.Value || __instance == null || !__instance.Downed || __instance.IsAI)
             {
-                return;
+                return true;
             }
 
-            var player = FikaPlayerField?.GetValue(__instance) as FikaPlayer;
-            if (player == null || !__instance.Downed)
+            var attacker = damageInfo.Player?.iPlayer;
+            bool fromAi = attacker != null && attacker.IsAI;
+
+            // AI bots cannot damage a downed player during the 15s grace period
+            if (fromAi && DownedStateManager.IsUnderAiGracePeriod(__instance))
             {
-                return;
+                __result = null;
+                return false;
             }
 
-            if (DownedStateManager.IsGraceExpiredFor(player.ProfileId))
+            try
             {
-                BledOutField?.SetValue(__instance, true);
-                DownedSetter?.Invoke(__instance, [false]);
-                DownedStateManager.SetPlayerDowned(player, false, broadcastNetwork: true);
+                __instance.ShotReactions(damageInfo, bodyPartType);
             }
+            catch
+            {
+                // Ignore visual reaction errors
+            }
+
+            DownedStateManager.SendDownedDamagePacket(
+                __instance.NetId,
+                damageInfo.Damage,
+                bodyPartType,
+                damageInfo.DamageType,
+                fromAi
+            );
+
+            __result = new PlayerHitInfo
+            {
+                PoV = __instance.PointOfView,
+                Penetrated = damageInfo.Penetrated,
+                Material = MaterialType.Body,
+            };
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// CRITICAL FIX FOR IMMORTALITY (Local shots on the local downed player, e.g. Host AI shooting Host):
+    /// Routes bullet hits into the Downed HP pool instead of being swallowed by IsAlive == false.
+    /// </summary>
+    public sealed class FikaPlayerApplyShotDownedPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(FikaPlayer), nameof(FikaPlayer.ApplyShot));
+
+        [PatchPrefix]
+        public static bool Prefix(
+            FikaPlayer __instance,
+            DamageInfo damageInfo,
+            EBodyPart bodyPartType,
+            ref PlayerHitInfo __result)
+        {
+            if (!ModConfig.Enabled.Value || __instance == null || !__instance.IsYourPlayer || !__instance.Downed || __instance.IsAI)
+            {
+                return true;
+            }
+
+            var attacker = damageInfo.Player?.iPlayer;
+            bool fromAi = attacker != null && attacker.IsAI;
+
+            if (fromAi && DownedStateManager.IsUnderAiGracePeriod(__instance))
+            {
+                __result = null;
+                return false;
+            }
+
+            _lastLocalBulletShotTime = Time.time;
+            DownedStateManager.ApplyDownedDamageToLocal(
+                __instance,
+                damageInfo.Damage,
+                bodyPartType,
+                damageInfo.DamageType,
+                fromAi
+            );
+
+            __result = new PlayerHitInfo
+            {
+                PoV = __instance.PointOfView,
+                Penetrated = damageInfo.Penetrated,
+                Material = MaterialType.Body,
+            };
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Routes non-bullet damage (explosions, grenades, melee, fire, barbed wire) into the local downed player's DBNO HP pool.
+    /// </summary>
+    public sealed class FikaPlayerApplyDamageInfoDownedPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(FikaPlayer), nameof(FikaPlayer.ApplyDamageInfo));
+
+        [PatchPrefix]
+        public static bool Prefix(FikaPlayer __instance, DamageInfo damageInfo, EBodyPart bodyPartType)
+        {
+            if (!ModConfig.Enabled.Value || __instance == null || !__instance.IsYourPlayer || !__instance.Downed || __instance.IsAI)
+            {
+                return true;
+            }
+
+            // Avoid double-counting bullets already handled by FikaPlayerApplyShotDownedPatch in the same frame
+            if ((damageInfo.DamageType == EDamageType.Bullet || damageInfo.DamageType == EDamageType.Sniper)
+                && Time.time - _lastLocalBulletShotTime < 0.02f)
+            {
+                return false;
+            }
+
+            var attacker = damageInfo.Player?.iPlayer;
+            bool fromAi = attacker != null && attacker.IsAI;
+
+            if (fromAi && DownedStateManager.IsUnderAiGracePeriod(__instance))
+            {
+                return false;
+            }
+
+            DownedStateManager.ApplyDownedDamageToLocal(
+                __instance,
+                damageInfo.Damage,
+                bodyPartType,
+                damageInfo.DamageType,
+                fromAi
+            );
+
+            return false;
         }
     }
 }

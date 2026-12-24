@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using EFT;
+using EFT.CameraControl;
+using Fika.Core.Main.ClientClasses;
 using Fika.Core.Main.Components;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
@@ -8,6 +11,7 @@ using Fika.Core.Modding.Events;
 using Fika.Core.Networking;
 using Fika.Core.Networking.LiteNetLib;
 using FikaDownedCrawl.Networking;
+using HarmonyLib;
 using UnityEngine;
 
 namespace FikaDownedCrawl.Managers;
@@ -18,12 +22,25 @@ public sealed class DownedRecord
     public int NetId;
     public float DownedAt;
     public float GraceUntil;
+    public float BleedoutTotal;
+    public float BleedoutRemaining;
+    public float DownedHp;
+    public float DownedMaxHp;
+    public float LastHitFlashTime;
     public bool GraceExpiredApplied;
+    public bool IsFinishing;
 }
 
 public static class DownedStateManager
 {
     private static readonly ConcurrentDictionary<string, DownedRecord> DownedByProfileId = new();
+    private static readonly FieldInfo BledOutField = AccessTools.Field(typeof(ClientHealthController), "_bledOut");
+    private static readonly MethodInfo DownedSetter = AccessTools.PropertySetter(typeof(ClientHealthController), nameof(ClientHealthController.Downed));
+    private static readonly MethodInfo PlayerDownedSetter = AccessTools.PropertySetter(typeof(FikaPlayer), nameof(FikaPlayer.Downed));
+    private static readonly FieldInfo BleedoutComponentField = AccessTools.Field(typeof(FikaPlayer), "_bleedout");
+    private static readonly Type BleedoutType = AccessTools.TypeByName("Fika.Core.Main.Components.Bleedout");
+    private static readonly MethodInfo BleedoutHideUiMethod = AccessTools.Method(BleedoutType, "HideUI");
+
     private static DownedCrawlController _controller;
 
     public static void Initialize()
@@ -46,6 +63,7 @@ public static class DownedStateManager
     public static void ClearAll()
     {
         DownedByProfileId.Clear();
+        WoundedPoseAnimator.ClearAll();
     }
 
     private static void OnNetworkManagerCreated(FikaNetworkManagerCreatedEvent e)
@@ -55,14 +73,16 @@ public static class DownedStateManager
             return;
         }
 
-        // Register custom packet on BOTH server and client (Fika modding rule #4)
+        // Register BOTH custom packets on BOTH server and client (Fika modding rule #4)
         if (FikaBackendUtils.IsServer)
         {
             e.Manager.RegisterPacket<DownedGraceSyncPacket, NetPeer>(OnGracePacketServer);
+            e.Manager.RegisterPacket<DownedDamagePacket, NetPeer>(OnDownedDamagePacketServer);
         }
         else
         {
             e.Manager.RegisterPacket<DownedGraceSyncPacket>(OnGracePacketClient);
+            e.Manager.RegisterPacket<DownedDamagePacket>(OnDownedDamagePacketClient);
         }
     }
 
@@ -73,7 +93,6 @@ public static class DownedStateManager
 
     private static void OnGameEnded(FikaGameEndedEvent e)
     {
-        // Also reset on FikaGameEndedEvent for map-to-map transit safety
         ClearAll();
     }
 
@@ -112,17 +131,26 @@ public static class DownedStateManager
         if (downed)
         {
             float now = Time.time;
+            float maxHp = Mathf.Max(20f, ModConfig.DownedMaxHealth.Value);
+            float bleedout = Mathf.Max(10f, ModConfig.BleedoutDurationSeconds.Value);
+
             DownedByProfileId[profileId] = new DownedRecord
             {
                 ProfileId = profileId,
                 NetId = netId,
                 DownedAt = now,
                 GraceUntil = now + graceSeconds,
+                BleedoutTotal = bleedout,
+                BleedoutRemaining = bleedout,
+                DownedHp = maxHp,
+                DownedMaxHp = maxHp,
+                LastHitFlashTime = -999f,
                 GraceExpiredApplied = false,
+                IsFinishing = false,
             };
 
             Plugin.LogSource?.LogInfo(
-                $"[FikaDownedCrawl] Player {profileId} (NetId={netId}) DOWNED. AI grace period: {graceSeconds:F1}s."
+                $"[FikaDownedCrawl] Player {profileId} (NetId={netId}) DOWNED. DownedHP={maxHp:F0}, Bleedout={bleedout:F0}s, AI Grace={graceSeconds:F1}s."
             );
         }
         else
@@ -146,13 +174,32 @@ public static class DownedStateManager
             GraceSeconds = graceSeconds,
         };
 
-        // broadcast: true -> FikaServer automatically relays to all other clients and invokes local callback
+        // broadcast: true -> FikaServer automatically relays to all other clients (Fika rule #5)
+        netManager.SendData(ref packet, DeliveryMethod.ReliableOrdered, broadcast: true);
+    }
+
+    public static void SendDownedDamagePacket(int targetNetId, float damage, EBodyPart bodyPart, EDamageType damageType, bool fromAi)
+    {
+        var netManager = FikaGlobals.NetworkManager;
+        if (netManager == null)
+        {
+            return;
+        }
+
+        var packet = new DownedDamagePacket
+        {
+            TargetNetId = targetNetId,
+            Damage = damage,
+            BodyPart = (byte)bodyPart,
+            DamageType = (int)damageType,
+            FromAi = fromAi,
+        };
+
         netManager.SendData(ref packet, DeliveryMethod.ReliableOrdered, broadcast: true);
     }
 
     private static void OnGracePacketServer(DownedGraceSyncPacket packet, NetPeer senderPeer)
     {
-        // Never re-send here because sender used broadcast: true (Fika modding rule #5)
         HandleGracePacket(packet);
     }
 
@@ -163,17 +210,161 @@ public static class DownedStateManager
 
     private static void HandleGracePacket(DownedGraceSyncPacket packet)
     {
-        if (!CoopHandler.TryGetCoopHandler(out var coop) || coop == null)
+        if (!CoopHandler.TryGetCoopHandler(out var coop) || coop?.Players == null)
         {
             return;
         }
 
-        if (coop.Players != null && coop.Players.TryGetValue(packet.PlayerNetId, out var fikaPlayer) && fikaPlayer != null)
+        if (coop.Players.TryGetValue(packet.PlayerNetId, out var fikaPlayer) && fikaPlayer != null)
         {
             if (!fikaPlayer.IsAI && !string.IsNullOrEmpty(fikaPlayer.ProfileId))
             {
                 ApplyDownedStateInternal(fikaPlayer.ProfileId, packet.PlayerNetId, packet.IsDowned, packet.GraceSeconds);
             }
+        }
+    }
+
+    private static void OnDownedDamagePacketServer(DownedDamagePacket packet, NetPeer senderPeer)
+    {
+        HandleDownedDamagePacket(packet);
+    }
+
+    private static void OnDownedDamagePacketClient(DownedDamagePacket packet)
+    {
+        HandleDownedDamagePacket(packet);
+    }
+
+    private static void HandleDownedDamagePacket(DownedDamagePacket packet)
+    {
+        var myPlayer = GetLocalPlayer();
+        if (myPlayer == null || !myPlayer.Downed || myPlayer.NetId != packet.TargetNetId)
+        {
+            return;
+        }
+
+        ApplyDownedDamageToLocal(
+            myPlayer,
+            packet.Damage,
+            (EBodyPart)packet.BodyPart,
+            (EDamageType)packet.DamageType,
+            packet.FromAi
+        );
+    }
+
+    /// <summary>
+    /// Applies real damage to the local downed player's DBNO HP pool and kills them cleanly at 0 HP.
+    /// AI damage is blocked ONLY during the 15s AI grace period; human/player shots and explosions always count.
+    /// </summary>
+    public static void ApplyDownedDamageToLocal(FikaPlayer player, float rawDamage, EBodyPart bodyPart, EDamageType damageType, bool fromAi)
+    {
+        if (player == null || !player.IsYourPlayer || !player.Downed)
+        {
+            return;
+        }
+
+        if (!TryGetRecord(player.ProfileId, out var record) || record.IsFinishing)
+        {
+            return;
+        }
+
+        if (fromAi && Time.time < record.GraceUntil)
+        {
+            return;
+        }
+
+        float effectiveDamage = Mathf.Max(5f, rawDamage);
+        if (bodyPart == EBodyPart.Head && ModConfig.DownedHeadshotInstantFinish.Value)
+        {
+            effectiveDamage = record.DownedMaxHp + 999f;
+        }
+
+        record.DownedHp = Mathf.Max(0f, record.DownedHp - effectiveDamage);
+        record.LastHitFlashTime = Time.time;
+
+        try
+        {
+            player.Speaker?.Play(EPhraseTrigger.OnBeingHurt, player.HealthStatus, true, null, (ETagFilter)0);
+        }
+        catch
+        {
+            // Ignore audio errors
+        }
+
+        Plugin.LogSource?.LogInfo(
+            $"[FikaDownedCrawl] Local downed player took {effectiveDamage:F1} dmg ({bodyPart}, {damageType}, fromAI={fromAi}). DownedHP={record.DownedHp:F1}/{record.DownedMaxHp:F0}"
+        );
+
+        if (record.DownedHp <= 0.01f)
+        {
+            ForceKillDownedPlayer(player, damageType);
+        }
+    }
+
+    /// <summary>
+    /// Cleanly transitions a downed local player into true EFT/Fika death (death screen, ragdoll corpse, network DeathPacket).
+    /// </summary>
+    public static void ForceKillDownedPlayer(FikaPlayer player, EDamageType damageType)
+    {
+        if (player == null || !player.IsYourPlayer)
+        {
+            return;
+        }
+
+        if (TryGetRecord(player.ProfileId, out var record))
+        {
+            if (record.IsFinishing)
+            {
+                return;
+            }
+
+            record.IsFinishing = true;
+            record.DownedHp = 0f;
+        }
+
+        try
+        {
+            var chc = player.ActiveHealthController?.TryCast<ClientHealthController>();
+            var bleedout = BleedoutComponentField?.GetValue(player) as MonoBehaviour;
+            if (bleedout != null)
+            {
+                BleedoutHideUiMethod?.Invoke(bleedout, null);
+                UnityEngine.Object.Destroy(bleedout);
+            }
+
+            // Restore movement limit & clear downed tracking before triggering lethal kill
+            player.MovementContext?.RemoveStateSpeedLimit(Player.ESpeedLimit.HealthCondition);
+            WoundedPoseAnimator.ResetPlayer(player);
+            SetPlayerDowned(player, false, broadcastNetwork: true);
+
+            // Reset DeathFade / camera tilt cleanly
+            var emptyFx = CameraManager.Instance?.EffectsController?.TryCast<EmptyEffectController>();
+            emptyFx?.DeathFade?.DisableEffect();
+
+            if (chc != null)
+            {
+                // Setting _bledOut = true forces CanBeDowned -> false, and IsAlive = true lets ActiveHealthController.Kill execute!
+                BledOutField?.SetValue(chc, true);
+                DownedSetter?.Invoke(chc, [false]);
+                PlayerDownedSetter?.Invoke(player, [false]);
+                chc.SetDamageCoeff(1f);
+                chc.UnpauseAllEffects();
+                chc.IsAlive = true;
+
+                var finalType = damageType == EDamageType.Undefined ? EDamageType.Bullet : damageType;
+                Plugin.LogSource?.LogInfo($"[FikaDownedCrawl] Executing final kill on downed player ({finalType}).");
+                chc.Kill(finalType);
+            }
+            else if (player.ActiveHealthController != null)
+            {
+                PlayerDownedSetter?.Invoke(player, [false]);
+                player.ActiveHealthController.SetDamageCoeff(1f);
+                player.ActiveHealthController.IsAlive = true;
+                player.ActiveHealthController.Kill(damageType == EDamageType.Undefined ? EDamageType.Bullet : damageType);
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogError($"[FikaDownedCrawl] ForceKillDownedPlayer error: {ex}");
         }
     }
 
@@ -226,21 +417,6 @@ public static class DownedStateManager
 
     public static IEnumerable<DownedRecord> GetAllDownedRecords() => DownedByProfileId.Values;
 
-    public static bool IsLocalPlayerDowned()
-    {
-        if (FikaBackendUtils.IsHeadless)
-        {
-            return false;
-        }
-
-        if (CoopHandler.TryGetCoopHandler(out var coop) && coop?.MyPlayer != null)
-        {
-            return coop.MyPlayer.Downed;
-        }
-
-        return false;
-    }
-
     public static FikaPlayer GetLocalPlayer()
     {
         if (FikaBackendUtils.IsHeadless)
@@ -254,10 +430,5 @@ public static class DownedStateManager
         }
 
         return null;
-    }
-
-    public static bool IsHumanPlayer(Player player)
-    {
-        return player != null && !player.IsAI;
     }
 }

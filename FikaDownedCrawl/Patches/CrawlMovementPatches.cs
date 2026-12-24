@@ -1,7 +1,6 @@
 using System.Reflection;
 using EFT;
 using EFT.CameraControl;
-using Fika.Core.Main.Components;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
 using FikaDownedCrawl.Managers;
@@ -12,9 +11,9 @@ using UnityEngine;
 namespace FikaDownedCrawl.Patches;
 
 /// <summary>
-/// Enables very slow prone crawling (with Tarkov's native prone crawl animation) while downed,
-/// locks out standing/jumping/sprinting/shooting, and replaces Fika's static corpse ragdoll
-/// on ObservedPlayer with a live prone-crawling teammate + moving ReviveInteractable zone.
+/// Enables very slow wounded crawling while downed, locks out standing/sprinting,
+/// keeps ObservedPlayer alive & animating (with Warzone wounded bone pose layered in LateUpdate),
+/// and attaches an interactive revive sphere collider to the crawling torso so teammates can press [F] -> Revive.
 /// </summary>
 public static class CrawlMovementPatches
 {
@@ -45,7 +44,6 @@ public static class CrawlMovementPatches
 
             if (downed && ModConfig.AllowDownedCrawl.Value)
             {
-                // Unfreeze WASD & character controller while staying locked in prone crawl
                 if (scc != null)
                 {
                     scc.IsMoveIgnored = false;
@@ -55,10 +53,12 @@ public static class CrawlMovementPatches
                 {
                     mc.IsAxesIgnored = false;
                     mc.IsInPronePose = true;
+                    float crawlSpeed = ModConfig.DownedCrawlSpeed.Value;
+                    mc.AddStateSpeedLimit(crawlSpeed, Player.ESpeedLimit.HealthCondition);
+                    mc.SetCharacterMovementSpeed(crawlSpeed, true);
                     mc.UpdateSpeedLimit();
                 }
 
-                // Clear pitch-black DeathFade so player can see where they are crawling
                 if (ModConfig.KeepClearVisionWhileCrawling.Value)
                 {
                     var emptyFx = CameraManager.Instance?.EffectsController?.TryCast<EmptyEffectController>();
@@ -74,9 +74,12 @@ public static class CrawlMovementPatches
             }
             else if (!downed)
             {
-                // Revived! Restore full speed & damage handling
+                WoundedPoseAnimator.ResetPlayer(__instance);
+
                 if (mc != null)
                 {
+                    mc.RemoveStateSpeedLimit(Player.ESpeedLimit.HealthCondition);
+                    mc.SetCharacterMovementSpeed(1f, true);
                     mc.UpdateSpeedLimit();
                 }
 
@@ -99,6 +102,11 @@ public static class CrawlMovementPatches
             }
 
             DownedStateManager.SetPlayerDowned(__instance, downed, broadcastNetwork: false);
+
+            if (!downed)
+            {
+                WoundedPoseAnimator.ResetPlayer(__instance);
+            }
         }
     }
 
@@ -130,51 +138,6 @@ public static class CrawlMovementPatches
     }
 
     /// <summary>
-    /// Clamp movement speed to a very slow crawl speed while downed.
-    /// </summary>
-    public sealed class ClampDownedCrawlSpeedPatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod() =>
-            AccessTools.Method(typeof(MovementContext), nameof(MovementContext.ClampSpeed));
-
-        [PatchPostfix]
-        public static void Postfix(MovementContext __instance, ref float __result)
-        {
-            if (!ModConfig.Enabled.Value || !ModConfig.AllowDownedCrawl.Value)
-            {
-                return;
-            }
-
-            var myPlayer = DownedStateManager.GetLocalPlayer();
-            if (myPlayer != null && myPlayer.Downed && myPlayer.MovementContext == __instance)
-            {
-                __result = Mathf.Min(__result, ModConfig.DownedCrawlSpeed.Value);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Block jumping while downed.
-    /// </summary>
-    public sealed class BlockJumpWhileDownedPatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod() =>
-            AccessTools.Method(typeof(MovementContext), nameof(MovementContext.OnJump));
-
-        [PatchPrefix]
-        public static bool Prefix(MovementContext __instance)
-        {
-            if (!ModConfig.Enabled.Value)
-            {
-                return true;
-            }
-
-            var myPlayer = DownedStateManager.GetLocalPlayer();
-            return myPlayer == null || !myPlayer.Downed || myPlayer.MovementContext != __instance;
-        }
-    }
-
-    /// <summary>
     /// Block sprinting while downed.
     /// </summary>
     public sealed class BlockSprintWhileDownedPatch : ModulePatch
@@ -196,9 +159,9 @@ public static class CrawlMovementPatches
     }
 
     /// <summary>
-    /// Replaces Fika's static corpse-ragdoll ReviveInteractable.Init with a live crawling setup:
-    /// keeps ObservedPlayer & its Animator enabled so teammates see the player crawling in prone,
-    /// and attaches an interactive sphere collider to the crawling torso so teammates can press [F] -> Revive.
+    /// Replaces Fika's static ragdoll ReviveInteractable.Init with a live crawling setup:
+    /// keeps ObservedPlayer & its Animator alive so teammates see the Warzone wounded crawl,
+    /// and attaches a generous Interactive sphere collider to the torso so teammates can press [F] -> Revive.
     /// </summary>
     public sealed class LiveCrawlReviveInteractableInitPatch : ModulePatch
     {
@@ -222,40 +185,37 @@ public static class CrawlMovementPatches
                 return false;
             }
 
-            // Keep ObservedPlayer & its prone-crawl animator alive and moving!
             observed.enabled = true;
             if (observed.BodyAnimatorCommon != null)
             {
                 observed.BodyAnimatorCommon.enabled = true;
             }
 
-            // Attach an interactive collider to the crawling body so GamePlayerOwner's raycast finds ReviveInteractable
-            var pelvis = observed.PlayerBones?.Pelvis?.Original ?? observed.Transform?.Original ?? observed.transform;
-            var existing = pelvis?.Find(ReviveZoneObjectName) ?? observed.transform.Find(ReviveZoneObjectName);
+            // Attach interactive collider to pelvis/torso (child of observed, so GetComponentInParent<IInteractive>() finds ReviveInteractable)
+            var anchor = observed.PlayerBones?.Pelvis?.Original ?? observed.Transform?.Original ?? observed.transform;
+            var existing = anchor?.Find(ReviveZoneObjectName) ?? observed.transform.Find(ReviveZoneObjectName);
             if (existing != null)
             {
                 UnityEngine.Object.Destroy(existing.gameObject);
             }
 
             var zoneGo = new GameObject(ReviveZoneObjectName);
-            zoneGo.transform.SetParent(pelvis, false);
+            zoneGo.transform.SetParent(anchor, false);
             zoneGo.transform.localPosition = new Vector3(0f, 0.25f, 0f);
 
             int interactiveLayer = LayerMask.NameToLayer("Interactive");
             if (interactiveLayer < 0)
             {
-                interactiveLayer = 22; // Standard EFT Interactive layer fallback
+                interactiveLayer = 22;
             }
 
             zoneGo.layer = interactiveLayer;
 
             var collider = zoneGo.AddComponent<SphereCollider>();
-            collider.radius = 0.85f;
+            collider.radius = 0.95f;
             collider.isTrigger = false;
 
-            // Keep Fika's wounded agony sound loop active while downed
             __instance.InvokeRepeating("AgonySFX", 3f, 7f);
-
             return false;
         }
     }
@@ -284,13 +244,14 @@ public static class CrawlMovementPatches
             var observed = ObservedPlayerField?.GetValue(__instance) as ObservedPlayer;
             if (observed != null)
             {
-                var pelvis = observed.PlayerBones?.Pelvis?.Original ?? observed.Transform?.Original ?? observed.transform;
-                var zone = pelvis?.Find(ReviveZoneObjectName) ?? observed.transform.Find(ReviveZoneObjectName);
+                var anchor = observed.PlayerBones?.Pelvis?.Original ?? observed.Transform?.Original ?? observed.transform;
+                var zone = anchor?.Find(ReviveZoneObjectName) ?? observed.transform.Find(ReviveZoneObjectName);
                 if (zone != null)
                 {
                     UnityEngine.Object.Destroy(zone.gameObject);
                 }
 
+                WoundedPoseAnimator.ResetPlayer(observed);
                 observed.enabled = true;
             }
 

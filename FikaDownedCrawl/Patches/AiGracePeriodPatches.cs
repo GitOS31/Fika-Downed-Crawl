@@ -6,9 +6,9 @@ using SPTushonka.Reflection.Patching;
 namespace FikaDownedCrawl.Patches;
 
 /// <summary>
-/// Prevents AI NPCs (Scavs, PMCs, Bosses, Rogues, Raiders, Black Division) from targeting
-/// or shooting a downed human player during the configured grace period (default: 15 seconds).
-/// Once the 15 seconds expire, bots immediately re-acquire and can engage normally.
+/// Prevents AI NPCs (Scavs, PMCs, Bosses, Rogues, Raiders, etc.) from spotting or targeting
+/// a downed human player during the configured grace period (default: 15 seconds).
+/// Uses ONLY unique-body IL2CPP methods (no shared native bodies -> zero NullReferenceException spam).
 /// </summary>
 public static class AiGracePeriodPatches
 {
@@ -27,48 +27,21 @@ public static class AiGracePeriodPatches
         }
     }
 
-    public sealed class EnemyInfoSetCanShootPatch : ModulePatch
+    public sealed class EnemyInfoCheckLookEnemyPatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod() =>
-            AccessTools.Method(typeof(EnemyInfo), nameof(EnemyInfo.SetCanShoot));
+            AccessTools.Method(typeof(EnemyInfo), nameof(EnemyInfo.CheckLookEnemy));
 
         [PatchPrefix]
-        public static void Prefix(EnemyInfo __instance, ref bool can)
+        public static bool Prefix(EnemyInfo __instance)
         {
-            if (can && __instance != null && DownedStateManager.IsUnderAiGracePeriod(__instance.Person))
+            if (__instance != null && DownedStateManager.IsUnderAiGracePeriod(__instance.Person))
             {
-                can = false;
+                __instance.SetVisible(false);
+                return false;
             }
-        }
-    }
 
-    public sealed class EnemyInfoGetIsVisiblePatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod() =>
-            AccessTools.PropertyGetter(typeof(EnemyInfo), nameof(EnemyInfo.IsVisible));
-
-        [PatchPostfix]
-        public static void Postfix(EnemyInfo __instance, ref bool __result)
-        {
-            if (__result && __instance != null && DownedStateManager.IsUnderAiGracePeriod(__instance.Person))
-            {
-                __result = false;
-            }
-        }
-    }
-
-    public sealed class EnemyInfoGetCanShootPatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod() =>
-            AccessTools.PropertyGetter(typeof(EnemyInfo), nameof(EnemyInfo.CanShoot));
-
-        [PatchPostfix]
-        public static void Postfix(EnemyInfo __instance, ref bool __result)
-        {
-            if (__result && __instance != null && DownedStateManager.IsUnderAiGracePeriod(__instance.Person))
-            {
-                __result = false;
-            }
+            return true;
         }
     }
 }
