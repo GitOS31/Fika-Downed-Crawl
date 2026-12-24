@@ -8,7 +8,7 @@ using SPTushonka.Reflection.Patching;
 namespace FikaDownedCrawl;
 
 [BepInDependency("com.fika.core", BepInDependency.DependencyFlags.HardDependency)]
-[BepInPlugin("com.gitos31.fikadownedcrawl", "Fika Downed Crawl", "2.0.1")]
+[BepInPlugin("com.gitos31.fikadownedcrawl", "Fika Downed Crawl", "3.0.0")]
 public sealed class Plugin : BasePlugin
 {
     internal static ManualLogSource LogSource { get; private set; }
@@ -20,6 +20,9 @@ public sealed class Plugin : BasePlugin
 
         // Required for custom Unity MonoBehaviours in IL2CPP (SPT 5.0)
         ClassInjector.RegisterTypeInIl2Cpp<DownedCrawlController>();
+
+        // Preload Blender Warzone DBNO keyframe clips embedded in DLL
+        BlenderClipPlayer.EnsureLoaded();
 
         DownedStateManager.Initialize();
 

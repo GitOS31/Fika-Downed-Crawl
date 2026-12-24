@@ -9,3 +9,5 @@ obj/
 .vscode/
 *.log
 *.zip
+
+Blender/_render_tmp/
