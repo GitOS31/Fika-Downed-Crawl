@@ -8,7 +8,7 @@ using SPTushonka.Reflection.Patching;
 namespace FikaDownedCrawl;
 
 [BepInDependency("com.fika.core", BepInDependency.DependencyFlags.HardDependency)]
-[BepInPlugin("com.gitos31.fikadownedcrawl", "Fika Downed Crawl", "2.0.0")]
+[BepInPlugin("com.gitos31.fikadownedcrawl", "Fika Downed Crawl", "2.0.1")]
 public sealed class Plugin : BasePlugin
 {
     internal static ManualLogSource LogSource { get; private set; }

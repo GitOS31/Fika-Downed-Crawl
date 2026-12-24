@@ -258,4 +258,32 @@ public static class CrawlMovementPatches
             return false;
         }
     }
+
+    /// <summary>
+    /// Ensures our live-crawl revive zone and wounded pose are cleaned up if a downed ObservedPlayer dies.
+    /// </summary>
+    public sealed class ObservedPlayerOnDeadCleanupPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(ObservedPlayer), nameof(ObservedPlayer.OnDead));
+
+        [PatchPrefix]
+        public static void Prefix(ObservedPlayer __instance)
+        {
+            if (__instance == null || __instance.IsAI)
+            {
+                return;
+            }
+
+            var anchor = __instance.PlayerBones?.Pelvis?.Original ?? __instance.Transform?.Original ?? __instance.transform;
+            var zone = anchor?.Find(ReviveZoneObjectName) ?? __instance.transform.Find(ReviveZoneObjectName);
+            if (zone != null)
+            {
+                UnityEngine.Object.Destroy(zone.gameObject);
+            }
+
+            WoundedPoseAnimator.ResetPlayer(__instance);
+            DownedStateManager.SetPlayerDowned(__instance, false, broadcastNetwork: false);
+        }
+    }
 }

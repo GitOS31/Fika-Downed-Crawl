@@ -196,10 +196,19 @@ public sealed class DownedCrawlController : MonoBehaviour
                 _giveUpHoldSeconds = 0f;
             }
 
-            // Transition local player out of 15s AI grace cleanly
+            // Transition local player out of 15s AI grace cleanly:
+            // Set IsAlive = true so Host AI bots immediately re-acquire & shoot the downed Host player
+            // (SetDamageCoeff(0f) keeps EFT's normal health passive while our ApplyShot/ApplyDamageInfo patches drain DownedHp -> ForceKillDownedPlayer!)
             if (Time.time >= record.GraceUntil && ModConfig.AllowAiFinishAfterGrace.Value && !record.GraceExpiredApplied)
             {
                 record.GraceExpiredApplied = true;
+                var ahc = myPlayer.ActiveHealthController;
+                if (ahc != null)
+                {
+                    ahc.SetDamageCoeff(0f);
+                    ahc.IsAlive = true;
+                }
+
                 Plugin.LogSource?.LogInfo("[FikaDownedCrawl] Local AI grace expired — NPCs can now target & finish you.");
             }
         }
