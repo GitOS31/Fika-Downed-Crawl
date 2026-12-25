@@ -30,6 +30,8 @@ public sealed class DownedCrawlController : MonoBehaviour
     private float _currentRoll;
     private float _currentPitchOffset;
     private float _giveUpHoldSeconds;
+    private Vector3 _lastLocalPos;
+    private bool _hasLastLocalPos;
     private Texture2D _solidTex;
     private GUIStyle _titleStyle;
     private GUIStyle _subStyle;
@@ -60,10 +62,9 @@ public sealed class DownedCrawlController : MonoBehaviour
             return;
         }
 
-        // Layer Warzone-style wounded skeleton pose AFTER Unity's Animator finishes
-        WoundedPoseAnimator.LateUpdateAll();
-
-        // Layer Warzone-style 1st-person wounded camera tilt & one-arm drag heave
+        // Note: WoundedPoseAnimator.ApplyAfterPlayerLateUpdate is now called directly inside
+        // Player.LateUpdate & ObservedPlayer.LateUpdate Postfixes so EFT Animator/IK cannot overwrite it!
+        // Layer Warzone-style 1st-person wounded camera tilt & scoot heave
         UpdateLocalWoundedCamera();
     }
 
@@ -91,8 +92,9 @@ public sealed class DownedCrawlController : MonoBehaviour
             {
                 if (observed.Downed && observed.NetworkHealthController != null)
                 {
-                    // Re-expose downed remote player to Host AI after 15s grace period expires
+                    // Ensure downed remote player is visible & targetable by Host AI after 15s grace expires
                     observed.NetworkHealthController.IsAlive = true;
+                    DownedStateManager.EnsurePlayerVisibleToBots(observed);
                     record.GraceExpiredApplied = true;
                     Plugin.LogSource?.LogInfo(
                         $"[FikaDownedCrawl] AI grace expired for remote player {observed.Profile?.Nickname} — NPCs can now engage & finish."
@@ -113,11 +115,25 @@ public sealed class DownedCrawlController : MonoBehaviour
         if (!myPlayer.Downed)
         {
             _giveUpHoldSeconds = 0f;
+            _hasLastLocalPos = false;
             return;
         }
 
-        // 1. Keep prone crawl active & movement slow and unfrozen
-        if (ModConfig.AllowDownedCrawl.Value)
+        bool isFinishing = DownedStateManager.IsFinishing(myPlayer.ProfileId);
+
+        // 0. Keep IsAlive = true & DamageCoeff = 0 while downed (unless finishing)
+        //    so WASD movement, Fika position sync, and Host BotSpawner never stall!
+        if (!isFinishing && myPlayer.ActiveHealthController != null)
+        {
+            myPlayer.ActiveHealthController.SetDamageCoeff(0f);
+            if (!myPlayer.ActiveHealthController.IsAlive)
+            {
+                myPlayer.ActiveHealthController.IsAlive = true;
+            }
+        }
+
+        // 1. Keep prone pose active, unfrozen, and drive smooth grounded WASD seated scoot movement
+        if (ModConfig.AllowDownedCrawl.Value && !isFinishing)
         {
             var mc = myPlayer.MovementContext;
             if (mc != null)
@@ -128,13 +144,6 @@ public sealed class DownedCrawlController : MonoBehaviour
                 }
 
                 mc.IsAxesIgnored = false;
-
-                float targetSpeed = ModConfig.DownedCrawlSpeed.Value;
-                if (mc.CharacterMovementSpeed > targetSpeed + 0.02f)
-                {
-                    mc.AddStateSpeedLimit(targetSpeed, Player.ESpeedLimit.HealthCondition);
-                    mc.SetCharacterMovementSpeed(targetSpeed, true);
-                }
             }
 
             var scc = myPlayer.CharacterController?.TryCast<SimpleCharacterController>();
@@ -142,9 +151,49 @@ public sealed class DownedCrawlController : MonoBehaviour
             {
                 scc.IsMoveIgnored = false;
             }
+
+            // Guaranteed grounded WASD scoot driver:
+            // EFT's native prone move can stall while downed/empty-hands or under stamina/fracture penalties.
+            // Measure native movement this frame; if below target scoot speed, drive CharacterController.Move directly
+            // with full wall/ground collision (Fika's ClientPacketSender replicates Transform.position automatically!).
+            var rootTf = myPlayer.Transform?.Original ?? myPlayer.transform;
+            if (rootTf != null)
+            {
+                float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                Vector3 curPos = rootTf.position;
+                float nativeMoved = 0f;
+                if (_hasLastLocalPos)
+                {
+                    Vector3 delta = curPos - _lastLocalPos;
+                    delta.y = 0f;
+                    nativeMoved = delta.magnitude;
+                }
+
+                float h = Input.GetAxisRaw("Horizontal");
+                float v = Input.GetAxisRaw("Vertical");
+                bool wantsMove = Mathf.Abs(h) > 0.05f || Mathf.Abs(v) > 0.05f;
+                if (wantsMove && myPlayer.CharacterController != null && !IsLocalPlayerBeingRevived(myPlayer))
+                {
+                    float yaw = mc != null ? mc.Yaw : rootTf.eulerAngles.y;
+                    Vector3 inputDir = new Vector3(h, 0f, v).normalized;
+                    Vector3 worldDir = Quaternion.Euler(0f, yaw, 0f) * inputDir;
+                    float scootSpeed = Mathf.Clamp(ModConfig.DownedCrawlSpeed.Value * 3.8f, 0.30f, 1.40f);
+                    float desiredStep = scootSpeed * dt;
+
+                    if (nativeMoved < desiredStep * 0.6f)
+                    {
+                        float extraStep = desiredStep - nativeMoved;
+                        Vector3 motion = worldDir * extraStep + Vector3.down * (1.5f * dt);
+                        myPlayer.CharacterController.Move(motion, dt);
+                    }
+                }
+
+                _lastLocalPos = rootTf.position;
+                _hasLastLocalPos = true;
+            }
         }
 
-        // 2. Keep screen readable while crawling (prevent Fika's pitch-black DeathFade)
+        // 2. Keep screen readable while crawling (prevent Fika's pitch-black DeathFade & FastBlur)
         if (ModConfig.KeepClearVisionWhileCrawling.Value)
         {
             var emptyFx = CameraManager.Instance?.EffectsController?.TryCast<EmptyEffectController>();
@@ -156,6 +205,8 @@ public sealed class DownedCrawlController : MonoBehaviour
                 deathFade._closeEyesValue = 0f;
                 deathFade.IsEnabled = false;
             }
+
+            emptyFx?._fastBlur?.Reset();
         }
 
         // 3. Bleedout timer, Give Up key, and 15s AI grace transition
@@ -207,6 +258,11 @@ public sealed class DownedCrawlController : MonoBehaviour
                 {
                     ahc.SetDamageCoeff(0f);
                     ahc.IsAlive = true;
+                }
+
+                if (FikaBackendUtils.IsServer)
+                {
+                    DownedStateManager.EnsurePlayerVisibleToBots(myPlayer);
                 }
 
                 Plugin.LogSource?.LogInfo("[FikaDownedCrawl] Local AI grace expired — NPCs can now target & finish you.");

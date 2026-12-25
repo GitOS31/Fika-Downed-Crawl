@@ -21,6 +21,8 @@ public static class DownedRulesPatches
     private static readonly FieldInfo BledOutField = AccessTools.Field(typeof(ClientHealthController), "_bledOut");
     private static readonly FieldInfo RevivesField = AccessTools.Field(typeof(ClientHealthController), "_revives");
     private static readonly MethodInfo CanBeRevivedMethod = AccessTools.Method(typeof(ClientHealthController), "CanBeRevivedByOtherPlayer");
+    private static readonly MethodInfo CanBeDownedGetter = AccessTools.PropertyGetter(typeof(ClientHealthController), "CanBeDowned");
+    private static readonly MethodInfo CheckInstantKillMethod = AccessTools.Method(typeof(ClientHealthController), "CheckIfDamageShouldInstantKill");
     private static readonly MethodInfo LatestDamageInfoGetter = AccessTools.PropertyGetter(typeof(FikaPlayer), "LatestDamageInfo");
 
     private static readonly Type ReviveType = AccessTools.TypeByName("Fika.Core.Main.Components.ReviveInteractable");
@@ -94,6 +96,49 @@ public static class DownedRulesPatches
             if (player is FikaPlayer fp && fp.Downed)
             {
                 return false;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Guards ClientHealthController.Kill:
+    /// 1. Because we keep ActiveHealthController.IsAlive = true while downed (so WASD movement & bots work cleanly),
+    ///    block any stray re-entry into Kill() while already downed (unless ForceKillDownedPlayer set IsFinishing).
+    /// 2. Right BEFORE ClientHealthController.Kill triggers NetworkSyncIsAlive to enter downed state,
+    ///    mark the player as EnteringDowned so BotSpawner.DeletePlayer / BotsController.DestroyInfo ignore it!
+    /// </summary>
+    public sealed class ClientHealthControllerKillGuardPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(ClientHealthController), nameof(ClientHealthController.Kill), [typeof(EDamageType)]);
+
+        [PatchPrefix]
+        public static bool Prefix(ClientHealthController __instance)
+        {
+            if (!ModConfig.Enabled.Value || __instance == null)
+            {
+                return true;
+            }
+
+            var player = FikaPlayerField?.GetValue(__instance) as FikaPlayer;
+            if (player == null || player.IsAI || !player.IsYourPlayer)
+            {
+                return true;
+            }
+
+            if (player.Downed)
+            {
+                // Already downed: only allow Kill() when ForceKillDownedPlayer explicitly finishes them
+                return DownedStateManager.IsFinishing(player.ProfileId);
+            }
+
+            bool canBeDowned = CanBeDownedGetter != null && (bool)CanBeDownedGetter.Invoke(__instance, null);
+            bool instantKill = CheckInstantKillMethod != null && (bool)CheckInstantKillMethod.Invoke(__instance, null);
+            if (__instance.ReviveEnabled && canBeDowned && !instantKill)
+            {
+                DownedStateManager.MarkEnteringDowned(player.ProfileId);
             }
 
             return true;

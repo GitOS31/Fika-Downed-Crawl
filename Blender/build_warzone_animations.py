@@ -11,6 +11,7 @@ ARTIFACT_DIR = r"C:\Users\ioguz\.gemini\antigravity\brain\633686bb-cb8d-423f-95d
 os.makedirs(OUT_DIR, exist_ok=True)
 os.makedirs(ARTIFACT_DIR, exist_ok=True)
 RENDER_MP4 = "--mp4" in sys.argv
+SKIP_RENDER = "--export-only" in sys.argv
 
 # ---------------------------------------------------------------------------
 # 1. CLEAN SCENE
@@ -595,29 +596,51 @@ def blender_vec_to_unity(v):
 def bake_action(action, frame_start, frame_end, loop):
     arm_obj.animation_data.action = action
     frames = []
+    # Bones whose exact 3D head->tail direction we align directly on Tarkov's skeleton
+    dir_bones = [
+        "Pelvis", "Spine1", "Spine2", "Spine3", "Neck", "Head",
+        "L_UpperArm", "L_Forearm", "L_Hand",
+        "R_UpperArm", "R_Forearm", "R_Hand",
+        "L_Thigh", "L_Calf", "L_Foot",
+        "R_Thigh", "R_Calf", "R_Foot",
+    ]
     for f in range(frame_start, frame_end + 1):
         scene.frame_set(f)
         bpy.context.view_layer.update()
-        pelvis_world = arm_obj.matrix_world @ arm_obj.pose.bones["Pelvis"].head
-        pelvis_offset = pelvis_world - REST_PELVIS_POS
 
-        bone_deltas = {}
-        for name, _, _, _ in BONE_DEFS:
-            pb = arm_obj.pose.bones[name]
-            pose_world_q = pb.matrix.to_3x3().to_quaternion()
-            delta_b = pose_world_q @ REST_Q[name].inverted()
-            delta_b.normalize()
-            bone_deltas[name] = blender_quat_to_unity(delta_b)
+        def wb_head(bn):
+            return arm_obj.matrix_world @ arm_obj.pose.bones[bn].head
+
+        def wb_tail(bn):
+            return arm_obj.matrix_world @ arm_obj.pose.bones[bn].tail
+
+        pelvis_world = wb_head("Pelvis")
+
+        # Exact Pelvis basis: Up = Pelvis->Spine1, Right = L_Thigh -> R_Thigh
+        p_up = (wb_head("Spine1") - pelvis_world).normalized()
+        p_right = (wb_head("R_Thigh") - wb_head("L_Thigh")).normalized()
+        # Exact Chest basis: Up = Spine3->Neck, Right = L_UpperArm -> R_UpperArm
+        c_up = (wb_head("Neck") - wb_head("Spine3")).normalized()
+        c_right = (wb_head("R_UpperArm") - wb_head("L_UpperArm")).normalized()
+
+        dirs = {}
+        for bn in dir_bones:
+            v = (wb_tail(bn) - wb_head(bn)).normalized()
+            dirs[bn] = blender_vec_to_unity(v)
 
         frames.append({
-            "pelvisOffset": blender_vec_to_unity(pelvis_offset),
-            "bones": bone_deltas,
+            "pelvisPos":   blender_vec_to_unity(pelvis_world),
+            "pelvisUp":    blender_vec_to_unity(p_up),
+            "pelvisRight": blender_vec_to_unity(p_right),
+            "chestUp":     blender_vec_to_unity(c_up),
+            "chestRight":  blender_vec_to_unity(c_right),
+            "dirs":        dirs,
         })
     return {"fps": 30, "loop": loop, "frameCount": len(frames), "frames": frames}
 
 export_data = {
-    "version": 2,
-    "rig": "TarkovPMC_20Bone_WarzoneDBNO_IK",
+    "version": 3,
+    "rig": "TarkovPMC_GeometricVectors_WarzoneDBNO",
     "clips": {
         "collapse": bake_action(act_collapse, 0, 36, False),
         "idle":     bake_action(act_idle,     0, 90, True),
@@ -633,6 +656,10 @@ print(f"EXPORTED_JSON={json_path} ({os.path.getsize(json_path)} bytes)")
 blend_path = os.path.join(OUT_DIR, "warzone_downed.blend")
 bpy.ops.wm.save_as_mainfile(filepath=blend_path)
 print(f"SAVED_BLEND={blend_path}")
+
+if SKIP_RENDER:
+    print("EXPORT_ONLY_DONE")
+    sys.exit(0)
 
 # ---------------------------------------------------------------------------
 # 8. RENDER STORYBOARDS (+ OPTIONAL MP4 WITH --mp4)

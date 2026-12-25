@@ -11,9 +11,11 @@ using UnityEngine;
 namespace FikaDownedCrawl.Patches;
 
 /// <summary>
-/// Enables very slow wounded crawling while downed, locks out standing/sprinting,
-/// keeps ObservedPlayer alive & animating (with Warzone wounded bone pose layered in LateUpdate),
-/// and attaches an interactive revive sphere collider to the crawling torso so teammates can press [F] -> Revive.
+/// Enables slow wounded scoot movement while downed, locks out standing/sprinting,
+/// keeps local & remote players' HealthController.IsAlive = true while downed (with SetDamageCoeff(0f))
+/// so WASD movement, Fika sync, ObservedPlayer.LateUpdate, and Host AI BotSpawner NEVER break,
+/// applies Blender Warzone wounded poses right after Player.LateUpdate & ObservedPlayer.LateUpdate,
+/// and attaches an interactive revive sphere collider so teammates can press [F] -> Revive.
 /// </summary>
 public static class CrawlMovementPatches
 {
@@ -34,6 +36,11 @@ public static class CrawlMovementPatches
 
             DownedStateManager.SetPlayerDowned(__instance, downed, broadcastNetwork: __instance.IsYourPlayer);
 
+            if (!downed && FikaBackendUtils.IsServer)
+            {
+                DownedStateManager.EnsurePlayerVisibleToBots(__instance);
+            }
+
             if (!__instance.IsYourPlayer || FikaBackendUtils.IsHeadless)
             {
                 return;
@@ -41,22 +48,35 @@ public static class CrawlMovementPatches
 
             var mc = __instance.MovementContext;
             var scc = __instance.CharacterController?.TryCast<SimpleCharacterController>();
+            var ahc = __instance.ActiveHealthController;
 
-            if (downed && ModConfig.AllowDownedCrawl.Value)
+            if (downed)
             {
-                if (scc != null)
+                // CRITICAL FIX for BOTH movement & post-revive bot visibility:
+                // Keep IsAlive = true while SetDamageCoeff(0f) protects EFT HP (real DBNO damage goes through
+                // DownedHp -> ForceKillDownedPlayer). This keeps EFT's PlayerOwner input, Fika state sync,
+                // and Host BotSpawner alive while CoopHandler.AreAllHumanPlayersDead() still checks player.Downed!
+                if (ahc != null)
                 {
-                    scc.IsMoveIgnored = false;
+                    ahc.SetDamageCoeff(0f);
+                    ahc.IsAlive = true;
                 }
 
-                if (mc != null)
+                if (ModConfig.AllowDownedCrawl.Value)
                 {
-                    mc.IsAxesIgnored = false;
-                    mc.IsInPronePose = true;
-                    float crawlSpeed = ModConfig.DownedCrawlSpeed.Value;
-                    mc.AddStateSpeedLimit(crawlSpeed, Player.ESpeedLimit.HealthCondition);
-                    mc.SetCharacterMovementSpeed(crawlSpeed, true);
-                    mc.UpdateSpeedLimit();
+                    if (scc != null)
+                    {
+                        scc.IsMoveIgnored = false;
+                    }
+
+                    if (mc != null)
+                    {
+                        mc.IsAxesIgnored = false;
+                        mc.IsInPronePose = true;
+                        mc.RemoveStateSpeedLimit(Player.ESpeedLimit.HealthCondition);
+                        mc.SetCharacterMovementSpeed(0.35f, true);
+                        mc.UpdateSpeedLimit();
+                    }
                 }
 
                 if (ModConfig.KeepClearVisionWhileCrawling.Value)
@@ -70,20 +90,32 @@ public static class CrawlMovementPatches
                         deathFade._closeEyesValue = 0f;
                         deathFade.IsEnabled = false;
                     }
+
+                    emptyFx?._fastBlur?.Reset();
                 }
             }
-            else if (!downed)
+            else
             {
                 WoundedPoseAnimator.ResetPlayer(__instance);
 
+                if (scc != null)
+                {
+                    scc.IsMoveIgnored = false;
+                }
+
                 if (mc != null)
                 {
+                    mc.IsAxesIgnored = false;
                     mc.RemoveStateSpeedLimit(Player.ESpeedLimit.HealthCondition);
                     mc.SetCharacterMovementSpeed(1f, true);
                     mc.UpdateSpeedLimit();
                 }
 
-                __instance.ActiveHealthController?.SetDamageCoeff(1f);
+                if (ahc != null)
+                {
+                    ahc.SetDamageCoeff(1f);
+                    ahc.IsAlive = true;
+                }
             }
         }
     }
@@ -103,10 +135,71 @@ public static class CrawlMovementPatches
 
             DownedStateManager.SetPlayerDowned(__instance, downed, broadcastNetwork: false);
 
+            // CRITICAL FIX for BOTH remote animation & permanent bot invisibility:
+            // ObservedPlayer.ToggleDowned(true) sets NetworkHealthController.IsAlive = false, which:
+            //   1) Makes ObservedPlayer.LateUpdate() return early (freezing the skeleton!)
+            //   2) Makes Host AI bots strip the remote player from BotsGroup / BotSpawner!
+            // Keeping NetworkHealthController.IsAlive = true fixes both, while AiGracePeriodPatches
+            // cleanly enforces the 15s NPC grace period!
+            if (__instance.NetworkHealthController != null)
+            {
+                __instance.NetworkHealthController.IsAlive = true;
+            }
+
             if (!downed)
             {
                 WoundedPoseAnimator.ResetPlayer(__instance);
+                if (FikaBackendUtils.IsServer)
+                {
+                    DownedStateManager.EnsurePlayerVisibleToBots(__instance);
+                }
             }
+        }
+    }
+
+    /// <summary>
+    /// Applies Blender Warzone DBNO geometric skeleton pose IMMEDIATELY AFTER EFT's Player.LateUpdate
+    /// (VisualPass, ProceduralWeaponAnimation, IK) finishes for the local FikaPlayer.
+    /// </summary>
+    public sealed class PlayerLateUpdateWoundedPosePatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(Player), nameof(Player.LateUpdate));
+
+        [PatchPostfix]
+        public static void Postfix(Player __instance)
+        {
+            if (!ModConfig.Enabled.Value || FikaBackendUtils.IsHeadless || __instance == null || __instance.IsAI)
+            {
+                return;
+            }
+
+            if (__instance is FikaPlayer fp && __instance is not ObservedPlayer)
+            {
+                WoundedPoseAnimator.ApplyAfterPlayerLateUpdate(fp);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Applies Blender Warzone DBNO geometric skeleton pose IMMEDIATELY AFTER ObservedPlayer.LateUpdate
+    /// (ObservedVisualPass, FBBIK) finishes for remote coop teammates.
+    /// (ObservedPlayer overrides LateUpdate without calling base.LateUpdate!)
+    /// </summary>
+    public sealed class ObservedPlayerLateUpdateWoundedPosePatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(ObservedPlayer), nameof(ObservedPlayer.LateUpdate));
+
+        [PatchPostfix]
+        public static void Postfix(ObservedPlayer __instance)
+        {
+            if (!ModConfig.Enabled.Value || FikaBackendUtils.IsHeadless || __instance == null || __instance.IsAI)
+            {
+                return;
+            }
+
+            WoundedPoseAnimator.ApplyAfterPlayerLateUpdate(__instance);
         }
     }
 
@@ -160,7 +253,7 @@ public static class CrawlMovementPatches
 
     /// <summary>
     /// Replaces Fika's static ragdoll ReviveInteractable.Init with a live crawling setup:
-    /// keeps ObservedPlayer & its Animator alive so teammates see the Warzone wounded crawl,
+    /// keeps ObservedPlayer & its Animator alive so teammates see the Warzone wounded scoot,
     /// and attaches a generous Interactive sphere collider to the torso so teammates can press [F] -> Revive.
     /// </summary>
     public sealed class LiveCrawlReviveInteractableInitPatch : ModulePatch
@@ -283,6 +376,7 @@ public static class CrawlMovementPatches
             }
 
             WoundedPoseAnimator.ResetPlayer(__instance);
+            DownedStateManager.ClearEnteringDowned(__instance.ProfileId);
             DownedStateManager.SetPlayerDowned(__instance, false, broadcastNetwork: false);
         }
     }

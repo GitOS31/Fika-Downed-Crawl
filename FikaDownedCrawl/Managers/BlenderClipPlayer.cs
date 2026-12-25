@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text.Json;
@@ -8,43 +7,61 @@ using UnityEngine;
 namespace FikaDownedCrawl.Managers;
 
 /// <summary>
-/// Loads and samples the Blender-authored 20-bone Warzone DBNO animation clips
+/// Loads and samples Blender-authored geometric 3D bone direction vectors + Pelvis/Chest bases
 /// (Collapse, Seated Idle, Seated Foot+Hand Scoot) embedded inside FikaDownedCrawl.dll.
-/// Zero per-frame heap allocations during sampling.
+/// Because we export pure 3D target directions rather than bone-local Euler/Quaternions,
+/// Tarkov's 3dsMax Biped local bone axes and rifle-holding stances NEVER distort the pose!
 /// </summary>
 public static class BlenderClipPlayer
 {
-    public const int BoneCount = 20;
+    public const int DirCount = 18;
 
-    // Ordered strictly parent-before-child so top-down world rotation application is exact
-    public static readonly string[] BoneNames =
+    public const int IdxPelvis = 0;
+    public const int IdxSpine1 = 1;
+    public const int IdxSpine2 = 2;
+    public const int IdxSpine3 = 3;
+    public const int IdxNeck = 4;
+    public const int IdxHead = 5;
+    public const int IdxLUpperArm = 6;
+    public const int IdxLForearm = 7;
+    public const int IdxLHand = 8;
+    public const int IdxRUpperArm = 9;
+    public const int IdxRForearm = 10;
+    public const int IdxRHand = 11;
+    public const int IdxLThigh = 12;
+    public const int IdxLCalf = 13;
+    public const int IdxLFoot = 14;
+    public const int IdxRThigh = 15;
+    public const int IdxRCalf = 16;
+    public const int IdxRFoot = 17;
+
+    public static readonly string[] DirBoneNames =
     [
-        "Pelvis",
-        "Spine1",
-        "Spine2",
-        "Spine3",
-        "Neck",
-        "Head",
-        "L_Clavicle",
-        "L_UpperArm",
-        "L_Forearm",
-        "L_Hand",
-        "R_Clavicle",
-        "R_UpperArm",
-        "R_Forearm",
-        "R_Hand",
-        "L_Thigh",
-        "L_Calf",
-        "L_Foot",
-        "R_Thigh",
-        "R_Calf",
-        "R_Foot",
+        "Pelvis", "Spine1", "Spine2", "Spine3", "Neck", "Head",
+        "L_UpperArm", "L_Forearm", "L_Hand",
+        "R_UpperArm", "R_Forearm", "R_Hand",
+        "L_Thigh", "L_Calf", "L_Foot",
+        "R_Thigh", "R_Calf", "R_Foot",
     ];
 
     public sealed class BakedFrame
     {
-        public Vector3 PelvisOffset;
-        public Quaternion[] BoneDeltas; // length == BoneCount
+        public Vector3 PelvisPos;
+        public Vector3 PelvisUp;
+        public Vector3 PelvisRight;
+        public Vector3 ChestUp;
+        public Vector3 ChestRight;
+        public Vector3[] Dirs; // length == DirCount
+    }
+
+    public sealed class SampledPose
+    {
+        public Vector3 PelvisPos;
+        public Vector3 PelvisUp;
+        public Vector3 PelvisRight;
+        public Vector3 ChestUp;
+        public Vector3 ChestRight;
+        public readonly Vector3[] Dirs = new Vector3[DirCount];
     }
 
     public sealed class BakedClip
@@ -95,7 +112,7 @@ public static class BlenderClipPlayer
             IsLoaded = CollapseClip != null && IdleClip != null && CrawlClip != null;
 
             Plugin.LogSource?.LogInfo(
-                $"[FikaDownedCrawl] Loaded Blender Warzone DBNO clips (Collapse={CollapseClip?.Frames.Length}f, Idle={IdleClip?.Frames.Length}f, Scoot/Crawl={CrawlClip?.Frames.Length}f)."
+                $"[FikaDownedCrawl] Loaded Blender geometric clips v3 (Collapse={CollapseClip?.Frames.Length}f, Idle={IdleClip?.Frames.Length}f, Scoot={CrawlClip?.Frames.Length}f)."
             );
         }
         catch (Exception ex)
@@ -103,6 +120,9 @@ public static class BlenderClipPlayer
             Plugin.LogSource?.LogError($"[FikaDownedCrawl] Failed to load Blender animation clips: {ex}");
         }
     }
+
+    private static Vector3 ReadVec3(JsonElement el) =>
+        new(el[0].GetSingle(), el[1].GetSingle(), el[2].GetSingle());
 
     private static BakedClip ParseClip(JsonElement clipEl)
     {
@@ -115,37 +135,23 @@ public static class BlenderClipPlayer
         int idx = 0;
         foreach (var fEl in framesEl.EnumerateArray())
         {
-            var po = fEl.GetProperty("pelvisOffset");
-            var pelvisOffset = new Vector3(
-                po[0].GetSingle(),
-                po[1].GetSingle(),
-                po[2].GetSingle()
-            );
-
-            var bonesEl = fEl.GetProperty("bones");
-            var deltas = new Quaternion[BoneCount];
-            for (int b = 0; b < BoneCount; b++)
+            var dirsEl = fEl.GetProperty("dirs");
+            var dirs = new Vector3[DirCount];
+            for (int b = 0; b < DirCount; b++)
             {
-                if (bonesEl.TryGetProperty(BoneNames[b], out var qEl))
-                {
-                    var q = new Quaternion(
-                        qEl[0].GetSingle(),
-                        qEl[1].GetSingle(),
-                        qEl[2].GetSingle(),
-                        qEl[3].GetSingle()
-                    );
-                    deltas[b] = Quaternion.Normalize(q);
-                }
-                else
-                {
-                    deltas[b] = Quaternion.identity;
-                }
+                dirs[b] = dirsEl.TryGetProperty(DirBoneNames[b], out var vEl)
+                    ? ReadVec3(vEl).normalized
+                    : Vector3.up;
             }
 
             frames[idx++] = new BakedFrame
             {
-                PelvisOffset = pelvisOffset,
-                BoneDeltas = deltas,
+                PelvisPos = ReadVec3(fEl.GetProperty("pelvisPos")),
+                PelvisUp = ReadVec3(fEl.GetProperty("pelvisUp")).normalized,
+                PelvisRight = ReadVec3(fEl.GetProperty("pelvisRight")).normalized,
+                ChestUp = ReadVec3(fEl.GetProperty("chestUp")).normalized,
+                ChestRight = ReadVec3(fEl.GetProperty("chestRight")).normalized,
+                Dirs = dirs,
             };
         }
 
@@ -158,16 +164,10 @@ public static class BlenderClipPlayer
         };
     }
 
-    public static void SampleClip(BakedClip clip, float timeSeconds, out Vector3 pelvisOffset, Quaternion[] outDeltas)
+    public static void SampleClip(BakedClip clip, float timeSeconds, SampledPose target)
     {
         if (clip == null || clip.Frames == null || clip.Frames.Length == 0)
         {
-            pelvisOffset = Vector3.zero;
-            for (int i = 0; i < BoneCount; i++)
-            {
-                outDeltas[i] = Quaternion.identity;
-            }
-
             return;
         }
 
@@ -194,10 +194,29 @@ public static class BlenderClipPlayer
         var f0 = clip.Frames[i0];
         var f1 = clip.Frames[i1];
 
-        pelvisOffset = Vector3.Lerp(f0.PelvisOffset, f1.PelvisOffset, frac);
-        for (int b = 0; b < BoneCount; b++)
+        target.PelvisPos = Vector3.Lerp(f0.PelvisPos, f1.PelvisPos, frac);
+        target.PelvisUp = Vector3.Slerp(f0.PelvisUp, f1.PelvisUp, frac).normalized;
+        target.PelvisRight = Vector3.Slerp(f0.PelvisRight, f1.PelvisRight, frac).normalized;
+        target.ChestUp = Vector3.Slerp(f0.ChestUp, f1.ChestUp, frac).normalized;
+        target.ChestRight = Vector3.Slerp(f0.ChestRight, f1.ChestRight, frac).normalized;
+
+        for (int b = 0; b < DirCount; b++)
         {
-            outDeltas[b] = Quaternion.Slerp(f0.BoneDeltas[b], f1.BoneDeltas[b], frac);
+            target.Dirs[b] = Vector3.Slerp(f0.Dirs[b], f1.Dirs[b], frac).normalized;
+        }
+    }
+
+    public static void BlendPoses(SampledPose a, SampledPose b, float t, SampledPose output)
+    {
+        output.PelvisPos = Vector3.Lerp(a.PelvisPos, b.PelvisPos, t);
+        output.PelvisUp = Vector3.Slerp(a.PelvisUp, b.PelvisUp, t).normalized;
+        output.PelvisRight = Vector3.Slerp(a.PelvisRight, b.PelvisRight, t).normalized;
+        output.ChestUp = Vector3.Slerp(a.ChestUp, b.ChestUp, t).normalized;
+        output.ChestRight = Vector3.Slerp(a.ChestRight, b.ChestRight, t).normalized;
+
+        for (int i = 0; i < DirCount; i++)
+        {
+            output.Dirs[i] = Vector3.Slerp(a.Dirs[i], b.Dirs[i], t).normalized;
         }
     }
 }

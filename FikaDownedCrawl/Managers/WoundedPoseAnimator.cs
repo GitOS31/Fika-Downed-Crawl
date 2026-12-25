@@ -1,23 +1,20 @@
+using System;
 using System.Collections.Generic;
 using EFT;
-using Fika.Core.Main.Components;
 using Fika.Core.Main.Players;
 using UnityEngine;
 
 namespace FikaDownedCrawl.Managers;
 
 /// <summary>
-/// Plays back our Blender 4.2 LTS Warzone DBNO keyframe clips (Collapse -> Seated Idle <-> Seated Foot+Hand Scoot)
-/// on Tarkov's real 20-bone PMC skeleton in LateUpdate (post-Animator).
+/// Applies our Blender 4.2 LTS Warzone DBNO animations (Collapse -> Seated Idle <-> Seated Foot+Hand Scoot)
+/// to Tarkov's real PMC skeleton directly inside Player.LateUpdate Postfix (AFTER EFT's Animator & IK finish!).
 ///
-/// Retargeting math (100% immune to Tarkov's 3dsMax Biped local bone axes):
-///   1. While any human PMC is standing upright at raid start, we capture each bone's exact standing rest
-///      orientation in character-root space: restCharRot[b] = Inverse(rootYawRot) * bone.rotation
-///      plus standing pelvis height (~0.96m).
-///   2. When downed, we sample the Blender character-space delta quaternion delta[b] + pelvisOffset,
-///      and apply top-down:
-///         bone.rotation = Slerp(bone.rotation, rootYawRot * (delta[b] * restCharRot[b]), blend)
-///         pelvis.position = Lerp(pelvis.position, groundPos + rootYawRot * (restPelvis + pelvisOffset), blend)
+/// Uses live geometric vector alignment (Quaternion.FromToRotation on live child-parent vectors + Pelvis/Chest
+/// orthonormal basis lock + hard floor-contact clamp) so:
+///   - ZERO dependence on Tarkov's 3dsMax Biped local bone axes
+///   - ZERO distortion from rifle-holding or prone Animator stances
+///   - ZERO limbs sinking below the ground!
 /// </summary>
 public static class WoundedPoseAnimator
 {
@@ -31,24 +28,38 @@ public static class WoundedPoseAnimator
         public float MoveBlend; // 0 = Seated Idle, 1 = Seated Foot+Hand Scoot
         public Vector3 LastPos;
         public bool HasLastPos;
+        public int LastFrameUpdated = -1;
 
-        public Transform[] Bones;
-        public Quaternion[] RestCharRots;
-        public float RestPelvisHeight;
-        public bool HasRestPose;
+        public Transform Pelvis;
+        public Transform Spine1;
+        public Transform Spine2;
+        public Transform Spine3;
+        public Transform Neck;
+        public Transform Head;
+
+        public Transform LUpperArm;
+        public Transform LForearm;
+        public Transform LHand;
+
+        public Transform RUpperArm;
+        public Transform RForearm;
+        public Transform RHand;
+
+        public Transform LThigh;
+        public Transform LCalf;
+        public Transform LFoot;
+        public Transform LToe;
+
+        public Transform RThigh;
+        public Transform RCalf;
+        public Transform RFoot;
+        public Transform RToe;
     }
 
     private static readonly Dictionary<string, PlayerAnimState> States = new();
-
-    // Shared PMC standing rest-pose template captured from the first standing human PMC in raid
-    // (all Tarkov PMCs share the identical skeleton.bundle rig, so this serves as a flawless fallback!)
-    private static Quaternion[] _sharedRestCharRots;
-    private static float _sharedRestPelvisHeight = 0.96f;
-
-    // Reusable scratch buffers (zero GC per frame)
-    private static readonly Quaternion[] SampleA = new Quaternion[BlenderClipPlayer.BoneCount];
-    private static readonly Quaternion[] SampleB = new Quaternion[BlenderClipPlayer.BoneCount];
-    private static readonly Quaternion[] FinalDeltas = new Quaternion[BlenderClipPlayer.BoneCount];
+    private static readonly BlenderClipPlayer.SampledPose PoseA = new();
+    private static readonly BlenderClipPlayer.SampledPose PoseB = new();
+    private static readonly BlenderClipPlayer.SampledPose FinalPose = new();
 
     public static void ClearAll()
     {
@@ -65,6 +76,7 @@ public static class WoundedPoseAnimator
                 st.CollapseTime = 0f;
                 st.CollapseDone = false;
                 st.MoveBlend = 0f;
+                st.HasLastPos = false;
             }
         }
     }
@@ -73,7 +85,7 @@ public static class WoundedPoseAnimator
     {
         if (!string.IsNullOrEmpty(profileId) && States.TryGetValue(profileId, out var s))
         {
-            return s.CrawlTime * Mathf.PI; // 2.0s cycle -> 2*pi rad
+            return s.CrawlTime * Mathf.PI;
         }
 
         return 0f;
@@ -89,9 +101,19 @@ public static class WoundedPoseAnimator
         return 0f;
     }
 
-    public static void LateUpdateAll()
+    /// <summary>
+    /// Invoked from Player.LateUpdate Postfix (after EFT Animator, ProceduralWeaponAnimation, and IK finish)
+    /// so nothing in EFT can overwrite or twist the Blender pose!
+    /// </summary>
+    public static void ApplyAfterPlayerLateUpdate(FikaPlayer player)
     {
-        if (!ModConfig.Enabled.Value || !ModConfig.WarzoneWoundedPose.Value)
+        if (!ModConfig.Enabled.Value || !ModConfig.WarzoneWoundedPose.Value || player == null || player.IsAI)
+        {
+            return;
+        }
+
+        string profileId = player.ProfileId;
+        if (string.IsNullOrEmpty(profileId))
         {
             return;
         }
@@ -102,84 +124,63 @@ public static class WoundedPoseAnimator
             return;
         }
 
-        if (!CoopHandler.TryGetCoopHandler(out var coop) || coop?.Players == null)
+        if (!States.TryGetValue(profileId, out var state))
+        {
+            if (!player.Downed)
+            {
+                return;
+            }
+
+            state = new PlayerAnimState();
+            States[profileId] = state;
+        }
+
+        // Prevent double-advancing timers if called twice in the same Unity frame
+        int frame = Time.frameCount;
+        float dt = (state.LastFrameUpdated == frame) ? 0f : Mathf.Clamp(Time.deltaTime, 0.001f, 0.1f);
+        state.LastFrameUpdated = frame;
+
+        if (!player.Downed)
+        {
+            if (state.Blend <= 0.005f)
+            {
+                state.CollapseTime = 0f;
+                state.CollapseDone = false;
+                state.MoveBlend = 0f;
+                state.HasLastPos = false;
+                return;
+            }
+
+            state.Blend = Mathf.MoveTowards(state.Blend, 0f, dt * 4.0f);
+            if (state.Blend <= 0.005f)
+            {
+                return;
+            }
+        }
+        else
+        {
+            state.Blend = Mathf.MoveTowards(state.Blend, 1f, dt * 5.0f);
+        }
+
+        if (state.Pelvis == null)
+        {
+            ResolveBones(player, state);
+            if (state.Pelvis == null)
+            {
+                return;
+            }
+        }
+
+        var rootTf = player.Transform?.Original ?? player.transform;
+        if (rootTf == null)
         {
             return;
         }
 
-        float dt = Time.deltaTime;
-        if (dt <= 0f || dt > 0.25f)
+        // Measure actual horizontal movement to blend smoothly between Seated Idle <-> Seated Foot+Hand Scoot
+        if (dt > 0f && player.Downed)
         {
-            dt = 0.016f;
-        }
-
-        foreach (var kvp in coop.Players)
-        {
-            var player = kvp.Value;
-            if (player == null || player.IsAI || string.IsNullOrEmpty(player.ProfileId))
-            {
-                continue;
-            }
-
-            if (!States.TryGetValue(player.ProfileId, out var state))
-            {
-                state = new PlayerAnimState();
-                States[player.ProfileId] = state;
-            }
-
-            // Ensure bone array is resolved
-            if (state.Bones == null || state.Bones[0] == null)
-            {
-                ResolveBones(player, state);
-                if (state.Bones == null || state.Bones[0] == null)
-                {
-                    continue;
-                }
-            }
-
-            // While standing upright and NOT downed, capture exact Tarkov standing rest pose once!
-            if (!player.Downed)
-            {
-                if (!state.HasRestPose)
-                {
-                    TryCaptureStandingRestPose(player, state);
-                }
-
-                if (state.Blend > 0.005f)
-                {
-                    state.Blend = Mathf.MoveTowards(state.Blend, 0f, dt * 3.5f);
-                    ApplyBlendedClipToPlayer(player, state);
-                }
-                else
-                {
-                    state.CollapseTime = 0f;
-                    state.CollapseDone = false;
-                    state.MoveBlend = 0f;
-                    state.HasLastPos = false;
-                }
-
-                continue;
-            }
-
-            // Player IS DOWNED! Ensure we have rest-pose rotations (fall back to shared PMC template if needed)
-            if (!state.HasRestPose && _sharedRestCharRots != null)
-            {
-                state.RestCharRots = _sharedRestCharRots;
-                state.RestPelvisHeight = _sharedRestPelvisHeight;
-                state.HasRestPose = true;
-            }
-
-            if (!state.HasRestPose)
-            {
-                continue;
-            }
-
-            // Smoothly blend into the Blender animation
-            state.Blend = Mathf.MoveTowards(state.Blend, 1f, dt * 5.0f);
-
-            // Detect real horizontal movement speed (seated scoot vs seated idle)
-            var rootTf = player.Transform?.Original ?? player.transform;
-            Vector3 pos = rootTf != null ? rootTf.position : Vector3.zero;
+            Vector3 pos = rootTf.position;
             float horizSpeed = 0f;
             if (state.HasLastPos)
             {
@@ -191,159 +192,196 @@ public static class WoundedPoseAnimator
             state.LastPos = pos;
             state.HasLastPos = true;
 
-            float targetMove = Mathf.Clamp01(horizSpeed / 0.22f);
+            float targetMove = Mathf.Clamp01(horizSpeed / 0.18f);
             if (player.IsYourPlayer)
             {
                 float ih = Input.GetAxisRaw("Horizontal");
                 float iv = Input.GetAxisRaw("Vertical");
                 if (Mathf.Abs(ih) > 0.05f || Mathf.Abs(iv) > 0.05f)
                 {
-                    targetMove = Mathf.Max(targetMove, 1.0f);
+                    targetMove = 1.0f;
                 }
             }
 
-            state.MoveBlend = Mathf.Lerp(state.MoveBlend, targetMove, dt * 6.5f);
+            state.MoveBlend = Mathf.Lerp(state.MoveBlend, targetMove, dt * 7.0f);
 
-            // Advance Collapse -> Idle <-> Seated Foot+Hand Scoot timers
             if (!state.CollapseDone)
             {
                 state.CollapseTime += dt;
-                if (state.CollapseTime >= BlenderClipPlayer.CollapseClip.Duration || state.MoveBlend > 0.45f)
+                if (state.CollapseTime >= BlenderClipPlayer.CollapseClip.Duration || state.MoveBlend > 0.35f)
                 {
                     state.CollapseDone = true;
                 }
             }
 
             state.IdleTime += dt;
-            state.CrawlTime += dt * (0.75f + 0.55f * state.MoveBlend);
-
-            ApplyBlendedClipToPlayer(player, state);
-        }
-    }
-
-    private static void ApplyBlendedClipToPlayer(FikaPlayer player, PlayerAnimState state)
-    {
-        var rootTf = player.Transform?.Original ?? player.transform;
-        if (rootTf == null)
-        {
-            return;
+            state.CrawlTime += dt * (0.85f + 0.50f * state.MoveBlend);
         }
 
-        Vector3 pelvisOffset;
-
+        // Sample Blender geometric pose (Collapse -> Seated Idle <-> Seated Scoot)
         if (!state.CollapseDone)
         {
-            // Play Collapse one-shot, cross-fading smoothly into Idle in the last 0.20s
             float remain = BlenderClipPlayer.CollapseClip.Duration - state.CollapseTime;
-            BlenderClipPlayer.SampleClip(BlenderClipPlayer.CollapseClip, state.CollapseTime, out pelvisOffset, FinalDeltas);
-
-            if (remain < 0.20f)
+            BlenderClipPlayer.SampleClip(BlenderClipPlayer.CollapseClip, state.CollapseTime, FinalPose);
+            if (remain < 0.22f)
             {
-                float t = 1f - Mathf.Clamp01(remain / 0.20f);
-                BlenderClipPlayer.SampleClip(BlenderClipPlayer.IdleClip, state.IdleTime, out var idlePos, SampleB);
-                pelvisOffset = Vector3.Lerp(pelvisOffset, idlePos, t);
-                for (int b = 0; b < BlenderClipPlayer.BoneCount; b++)
-                {
-                    FinalDeltas[b] = Quaternion.Slerp(FinalDeltas[b], SampleB[b], t);
-                }
+                float t = 1f - Mathf.Clamp01(remain / 0.22f);
+                BlenderClipPlayer.SampleClip(BlenderClipPlayer.IdleClip, state.IdleTime, PoseB);
+                BlenderClipPlayer.BlendPoses(FinalPose, PoseB, t, FinalPose);
             }
         }
         else if (state.MoveBlend <= 0.01f)
         {
-            BlenderClipPlayer.SampleClip(BlenderClipPlayer.IdleClip, state.IdleTime, out pelvisOffset, FinalDeltas);
+            BlenderClipPlayer.SampleClip(BlenderClipPlayer.IdleClip, state.IdleTime, FinalPose);
         }
         else if (state.MoveBlend >= 0.99f)
         {
-            BlenderClipPlayer.SampleClip(BlenderClipPlayer.CrawlClip, state.CrawlTime, out pelvisOffset, FinalDeltas);
+            BlenderClipPlayer.SampleClip(BlenderClipPlayer.CrawlClip, state.CrawlTime, FinalPose);
         }
         else
         {
-            // Smooth cross-fade between Seated Idle and Seated Foot+Hand Scoot!
-            BlenderClipPlayer.SampleClip(BlenderClipPlayer.IdleClip, state.IdleTime, out var posA, SampleA);
-            BlenderClipPlayer.SampleClip(BlenderClipPlayer.CrawlClip, state.CrawlTime, out var posB, SampleB);
-            pelvisOffset = Vector3.Lerp(posA, posB, state.MoveBlend);
-            for (int b = 0; b < BlenderClipPlayer.BoneCount; b++)
-            {
-                FinalDeltas[b] = Quaternion.Slerp(SampleA[b], SampleB[b], state.MoveBlend);
-            }
+            BlenderClipPlayer.SampleClip(BlenderClipPlayer.IdleClip, state.IdleTime, PoseA);
+            BlenderClipPlayer.SampleClip(BlenderClipPlayer.CrawlClip, state.CrawlTime, PoseB);
+            BlenderClipPlayer.BlendPoses(PoseA, PoseB, state.MoveBlend, FinalPose);
         }
 
-        // Pure yaw-only character frame (grounded at player's feet!)
-        Quaternion rootYawRot = Quaternion.Euler(0f, rootTf.eulerAngles.y, 0f);
-        float blend = state.Blend;
-
-        // 1. Place Pelvis at exact seated height above ground (rootTf.position.y is ground level)
-        Transform pelvisTf = state.Bones[0];
-        if (pelvisTf != null)
-        {
-            Vector3 desiredLocalPelvis = new Vector3(0f, state.RestPelvisHeight, 0f) + pelvisOffset;
-            Vector3 desiredWorldPelvis = rootTf.position + rootYawRot * desiredLocalPelvis;
-            pelvisTf.position = Vector3.Lerp(pelvisTf.position, desiredWorldPelvis, blend);
-        }
-
-        // 2. Apply exact character-space Blender bone rotations top-down (parent before child!)
-        bool isLocalPlayer = player.IsYourPlayer;
-        for (int b = 0; b < BlenderClipPlayer.BoneCount; b++)
-        {
-            // Leave local player's Neck (4) and Head (5) to the 1st-person camera/mouse-look
-            if (isLocalPlayer && (b == 4 || b == 5))
-            {
-                continue;
-            }
-
-            Transform boneTf = state.Bones[b];
-            if (boneTf == null)
-            {
-                continue;
-            }
-
-            Quaternion targetWorldRot = rootYawRot * (FinalDeltas[b] * state.RestCharRots[b]);
-            boneTf.rotation = Quaternion.Slerp(boneTf.rotation, targetWorldRot, blend);
-        }
+        ApplyGeometricPose(player, state, rootTf, FinalPose, state.Blend);
     }
 
-    private static void TryCaptureStandingRestPose(FikaPlayer player, PlayerAnimState state)
+    private static void ApplyGeometricPose(
+        FikaPlayer player,
+        PlayerAnimState s,
+        Transform rootTf,
+        BlenderClipPlayer.SampledPose pose,
+        float blend)
     {
-        var mc = player.MovementContext;
-        if (mc != null && (mc.IsInPronePose || mc.PoseLevel < 0.85f))
+        // Pure yaw-only grounded character frame (immune to Tarkov's prone root pitch!)
+        Quaternion rootYaw = Quaternion.Euler(0f, rootTf.eulerAngles.y, 0f);
+        float groundY = rootTf.position.y;
+        Vector3 groundOrigin = new Vector3(rootTf.position.x, groundY, rootTf.position.z);
+
+        // 1. Place Pelvis at exact Blender height above ground (Seated Idle/Scoot: ~0.15m..0.19m above floor)
+        Vector3 targetPelvisWorld = groundOrigin + rootYaw * pose.PelvisPos;
+        s.Pelvis.position = Vector3.Lerp(s.Pelvis.position, targetPelvisWorld, blend);
+
+        // 2. Align Pelvis orthonormal basis (Up = Pelvis->Spine1, Right = LThigh->RThigh)
+        if (s.Spine1 != null && s.LThigh != null && s.RThigh != null)
         {
-            return;
+            Vector3 curUp = s.Spine1.position - s.Pelvis.position;
+            Vector3 curRight = s.RThigh.position - s.LThigh.position;
+            AlignBasis(s.Pelvis, curRight, curUp, rootYaw * pose.PelvisRight, rootYaw * pose.PelvisUp, blend);
         }
 
-        var rootTf = player.Transform?.Original ?? player.transform;
-        var pelvisTf = state.Bones[0];
-        if (rootTf == null || pelvisTf == null)
+        // 3. Align Spine chain top-down
+        AlignBoneToChildDir(s.Spine1, s.Spine2, rootYaw * pose.Dirs[BlenderClipPlayer.IdxSpine1], blend);
+        AlignBoneToChildDir(s.Spine2, s.Spine3, rootYaw * pose.Dirs[BlenderClipPlayer.IdxSpine2], blend);
+        AlignBoneToChildDir(s.Spine3, s.Neck, rootYaw * pose.Dirs[BlenderClipPlayer.IdxSpine3], blend);
+
+        // Lock Chest twist so shoulders face cleanly forward-twisted like Blender (never backwards!)
+        if (s.Spine3 != null && s.Neck != null && s.LUpperArm != null && s.RUpperArm != null)
         {
-            return;
+            Vector3 curChestUp = s.Neck.position - s.Spine3.position;
+            Vector3 curChestRight = s.RUpperArm.position - s.LUpperArm.position;
+            AlignBasis(s.Spine3, curChestRight, curChestUp, rootYaw * pose.ChestRight, rootYaw * pose.ChestUp, blend);
         }
 
-        float pelvisY = pelvisTf.position.y - rootTf.position.y;
-        if (pelvisY < 0.72f || pelvisY > 1.25f)
+        // 4. Neck & Head (3rd-person only — leave local player's head free for 1st-person look)
+        if (!player.IsYourPlayer)
         {
-            return; // Not standing upright yet
+            AlignBoneToChildDir(s.Neck, s.Head, rootYaw * pose.Dirs[BlenderClipPlayer.IdxNeck], blend);
         }
 
-        Quaternion invRootYaw = Quaternion.Inverse(Quaternion.Euler(0f, rootTf.eulerAngles.y, 0f));
-        var restRots = new Quaternion[BlenderClipPlayer.BoneCount];
-        for (int b = 0; b < BlenderClipPlayer.BoneCount; b++)
-        {
-            var tf = state.Bones[b];
-            restRots[b] = tf != null ? Quaternion.Normalize(invRootYaw * tf.rotation) : Quaternion.identity;
-        }
+        // 5. Left Arm (tightly clutching the abdomen wound!)
+        AlignBoneToChildDir(s.LUpperArm, s.LForearm, rootYaw * pose.Dirs[BlenderClipPlayer.IdxLUpperArm], blend);
+        AlignBoneToChildDir(s.LForearm, s.LHand, rootYaw * pose.Dirs[BlenderClipPlayer.IdxLForearm], blend);
 
-        state.RestCharRots = restRots;
-        state.RestPelvisHeight = pelvisY;
-        state.HasRestPose = true;
+        // 6. Right Arm (braced flat on the ground beside/behind right hip, stepping with scoot!)
+        AlignBoneToChildDir(s.RUpperArm, s.RForearm, rootYaw * pose.Dirs[BlenderClipPlayer.IdxRUpperArm], blend);
+        AlignBoneToChildDir(s.RForearm, s.RHand, rootYaw * pose.Dirs[BlenderClipPlayer.IdxRForearm], blend);
 
-        if (_sharedRestCharRots == null)
+        // 7. Left Leg & Right Leg (knees bent UP, boots stepping & pushing/pulling cleanly on ground!)
+        AlignBoneToChildDir(s.LThigh, s.LCalf, rootYaw * pose.Dirs[BlenderClipPlayer.IdxLThigh], blend);
+        AlignBoneToChildDir(s.LCalf, s.LFoot, rootYaw * pose.Dirs[BlenderClipPlayer.IdxLCalf], blend);
+        AlignBoneToChildDir(s.LFoot, s.LToe, rootYaw * pose.Dirs[BlenderClipPlayer.IdxLFoot], blend);
+
+        AlignBoneToChildDir(s.RThigh, s.RCalf, rootYaw * pose.Dirs[BlenderClipPlayer.IdxRThigh], blend);
+        AlignBoneToChildDir(s.RCalf, s.RFoot, rootYaw * pose.Dirs[BlenderClipPlayer.IdxRCalf], blend);
+        AlignBoneToChildDir(s.RFoot, s.RToe, rootYaw * pose.Dirs[BlenderClipPlayer.IdxRFoot], blend);
+
+        // 8. Hard floor-contact safety clamp: NEVER let pelvis, boots, knees, or right hand sink below groundY!
+        float lowestY = s.Pelvis.position.y - 0.11f;
+        if (s.LFoot != null) lowestY = Mathf.Min(lowestY, s.LFoot.position.y - 0.05f);
+        if (s.RFoot != null) lowestY = Mathf.Min(lowestY, s.RFoot.position.y - 0.05f);
+        if (s.RHand != null) lowestY = Mathf.Min(lowestY, s.RHand.position.y - 0.03f);
+
+        if (lowestY < groundY)
         {
-            _sharedRestCharRots = restRots;
-            _sharedRestPelvisHeight = pelvisY;
-            Plugin.LogSource?.LogInfo($"[FikaDownedCrawl] Captured exact Tarkov PMC standing rest pose (PelvisH={pelvisY:F3}m).");
+            s.Pelvis.position += Vector3.up * (groundY - lowestY);
         }
     }
 
-    private static void ResolveBones(FikaPlayer player, PlayerAnimState state)
+    private static void AlignBasis(
+        Transform boneTf,
+        Vector3 curRight,
+        Vector3 curUp,
+        Vector3 tgtRight,
+        Vector3 tgtUp,
+        float blend)
+    {
+        if (boneTf == null || curRight.sqrMagnitude < 1e-6f || curUp.sqrMagnitude < 1e-6f)
+        {
+            return;
+        }
+
+        Vector3 cU = curUp.normalized;
+        Vector3 cF = Vector3.Cross(curRight.normalized, cU); // Unity LH: Right x Up = Forward
+        if (cF.sqrMagnitude < 1e-6f)
+        {
+            return;
+        }
+
+        cF.Normalize();
+
+        Vector3 tU = tgtUp.normalized;
+        Vector3 tF = Vector3.Cross(tgtRight.normalized, tU);
+        if (tF.sqrMagnitude < 1e-6f)
+        {
+            return;
+        }
+
+        tF.Normalize();
+
+        Quaternion curBasis = Quaternion.LookRotation(cF, cU);
+        Quaternion tgtBasis = Quaternion.LookRotation(tF, tU);
+        Quaternion delta = tgtBasis * Quaternion.Inverse(curBasis);
+        Quaternion targetRot = delta * boneTf.rotation;
+
+        boneTf.rotation = blend >= 0.999f ? targetRot : Quaternion.Slerp(boneTf.rotation, targetRot, blend);
+    }
+
+    private static void AlignBoneToChildDir(Transform boneTf, Transform childTf, Vector3 worldTargetDir, float blend)
+    {
+        if (boneTf == null || childTf == null || worldTargetDir.sqrMagnitude < 1e-6f)
+        {
+            return;
+        }
+
+        Vector3 curDir = childTf.position - boneTf.position;
+        if (curDir.sqrMagnitude < 1e-6f)
+        {
+            return;
+        }
+
+        curDir.Normalize();
+        Vector3 tgtDir = worldTargetDir.normalized;
+
+        Quaternion align = Quaternion.FromToRotation(curDir, tgtDir);
+        Quaternion targetRot = align * boneTf.rotation;
+
+        boneTf.rotation = blend >= 0.999f ? targetRot : Quaternion.Slerp(boneTf.rotation, targetRot, blend);
+    }
+
+    private static void ResolveBones(FikaPlayer player, PlayerAnimState s)
     {
         var pb = player.PlayerBones;
         if (pb == null)
@@ -351,61 +389,57 @@ public static class WoundedPoseAnimator
             return;
         }
 
-        var bones = new Transform[BlenderClipPlayer.BoneCount];
-        bones[0] = pb.Pelvis?.Original;
-        bones[1] = pb.Spine1;
-        bones[2] = pb.Ribcage?.Original;
-        bones[3] = pb.Spine3?.Original;
-        bones[4] = pb.Neck;
-        bones[5] = pb.Head?.Original;
+        s.Pelvis = pb.Pelvis?.Original;
+        s.Spine1 = pb.Spine1;
+        s.Spine2 = pb.Ribcage?.Original;
+        s.Spine3 = pb.Spine3?.Original;
+        s.Neck = pb.Neck;
+        s.Head = pb.Head?.Original;
 
-        var shoulders = pb.Shoulders;
         var upperarms = pb.Upperarms;
         var forearms = pb.Forearms;
 
-        bones[6] = pb.LeftShoulder?.Original ?? (shoulders != null && shoulders.Length > 0 ? shoulders[0] : null);
-        bones[7] = upperarms != null && upperarms.Length > 0 ? upperarms[0] : null;
-        bones[8] = forearms != null && forearms.Length > 0 ? forearms[0] : null;
-        bones[9] = pb.LeftPalm;
+        s.LUpperArm = upperarms != null && upperarms.Length > 0 ? upperarms[0] : null;
+        s.LForearm = forearms != null && forearms.Length > 0 ? forearms[0] : null;
+        s.LHand = pb.LeftPalm;
 
-        bones[10] = pb.RightShoulder?.Original ?? (shoulders != null && shoulders.Length > 1 ? shoulders[1] : null);
-        bones[11] = upperarms != null && upperarms.Length > 1 ? upperarms[1] : null;
-        bones[12] = forearms != null && forearms.Length > 1 ? forearms[1] : null;
-        bones[13] = pb.RightPalm;
+        s.RUpperArm = upperarms != null && upperarms.Length > 1 ? upperarms[1] : null;
+        s.RForearm = forearms != null && forearms.Length > 1 ? forearms[1] : null;
+        s.RHand = pb.RightPalm;
 
-        bones[14] = pb.LeftThigh1?.Original;
-        bones[15] = pb.LeftThigh2?.Original;
-        bones[16] = FindFootChild(bones[15], "Base HumanLFoot");
+        s.LThigh = pb.LeftThigh1?.Original;
+        s.LCalf = pb.LeftThigh2?.Original;
+        s.LFoot = FindChildByNameOrKeyword(s.LCalf, "Base HumanLFoot", "Foot");
+        s.LToe = FindChildByNameOrKeyword(s.LFoot, "Base HumanLToe", "Toe");
 
-        bones[17] = pb.RightThigh1?.Original;
-        bones[18] = pb.RightThigh2?.Original;
-        bones[19] = FindFootChild(bones[18], "Base HumanRFoot");
-
-        state.Bones = bones;
+        s.RThigh = pb.RightThigh1?.Original;
+        s.RCalf = pb.RightThigh2?.Original;
+        s.RFoot = FindChildByNameOrKeyword(s.RCalf, "Base HumanRFoot", "Foot");
+        s.RToe = FindChildByNameOrKeyword(s.RFoot, "Base HumanRToe", "Toe");
     }
 
-    private static Transform FindFootChild(Transform calf, string expectedName)
+    private static Transform FindChildByNameOrKeyword(Transform parent, string expectedName, string keyword)
     {
-        if (calf == null)
+        if (parent == null)
         {
             return null;
         }
 
-        var named = calf.Find(expectedName);
+        var named = parent.Find(expectedName);
         if (named != null)
         {
             return named;
         }
 
-        for (int i = 0; i < calf.childCount; i++)
+        for (int i = 0; i < parent.childCount; i++)
         {
-            var child = calf.GetChild(i);
-            if (child != null && child.name.IndexOf("Foot", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            var child = parent.GetChild(i);
+            if (child != null && child.name.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return child;
             }
         }
 
-        return calf.childCount > 0 ? calf.GetChild(0) : null;
+        return parent.childCount > 0 ? parent.GetChild(0) : null;
     }
 }

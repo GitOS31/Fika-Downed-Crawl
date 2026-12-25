@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
 using Fika.Core.Main.ClientClasses;
@@ -34,6 +35,7 @@ public sealed class DownedRecord
 public static class DownedStateManager
 {
     private static readonly ConcurrentDictionary<string, DownedRecord> DownedByProfileId = new();
+    private static readonly ConcurrentDictionary<string, float> EnteringDownedUntil = new();
     private static readonly FieldInfo BledOutField = AccessTools.Field(typeof(ClientHealthController), "_bledOut");
     private static readonly MethodInfo DownedSetter = AccessTools.PropertySetter(typeof(ClientHealthController), nameof(ClientHealthController.Downed));
     private static readonly MethodInfo PlayerDownedSetter = AccessTools.PropertySetter(typeof(FikaPlayer), nameof(FikaPlayer.Downed));
@@ -63,7 +65,101 @@ public static class DownedStateManager
     public static void ClearAll()
     {
         DownedByProfileId.Clear();
+        EnteringDownedUntil.Clear();
         WoundedPoseAnimator.ClearAll();
+    }
+
+    public static void MarkEnteringDowned(string profileId)
+    {
+        if (!string.IsNullOrEmpty(profileId))
+        {
+            EnteringDownedUntil[profileId] = Time.time + 2.5f;
+        }
+    }
+
+    public static void ClearEnteringDowned(string profileId)
+    {
+        if (!string.IsNullOrEmpty(profileId))
+        {
+            EnteringDownedUntil.TryRemove(profileId, out _);
+        }
+    }
+
+    public static bool IsDownedOrEntering(string profileId)
+    {
+        if (string.IsNullOrEmpty(profileId))
+        {
+            return false;
+        }
+
+        if (DownedByProfileId.TryGetValue(profileId, out var rec) && !rec.IsFinishing)
+        {
+            return true;
+        }
+
+        return EnteringDownedUntil.TryGetValue(profileId, out float until) && Time.time < until;
+    }
+
+    public static bool IsFinishing(string profileId)
+    {
+        return !string.IsNullOrEmpty(profileId)
+            && DownedByProfileId.TryGetValue(profileId, out var rec)
+            && rec.IsFinishing;
+    }
+
+    /// <summary>
+    /// Host-side safety guarantee: ensures a revived (or post-grace) human player is NOT stuck in
+    /// BotSpawner._deletedPlayers and IS registered in BotSpawner._allPlayers / BotsController so AI bots
+    /// immediately detect and engage them again.
+    /// </summary>
+    public static void EnsurePlayerVisibleToBots(FikaPlayer player)
+    {
+        if (!FikaBackendUtils.IsServer || player == null || player.IsAI || string.IsNullOrEmpty(player.ProfileId))
+        {
+            return;
+        }
+
+        try
+        {
+            var botGame = Singleton<IBotGame>.Instance;
+            var bc = botGame?.BotsController;
+            var spawner = bc?.BotSpawner;
+            if (bc == null || spawner == null)
+            {
+                return;
+            }
+
+            string pid = player.ProfileId;
+            bool wasDeleted = spawner._deletedPlayers != null && spawner._deletedPlayers.Remove(pid);
+
+            bool inAllPlayers = false;
+            if (spawner._allPlayers != null)
+            {
+                for (int i = 0; i < spawner._allPlayers.Count; i++)
+                {
+                    var p = spawner._allPlayers[i];
+                    if (p != null && p.ProfileId == pid)
+                    {
+                        inAllPlayers = true;
+                        break;
+                    }
+                }
+            }
+
+            if (wasDeleted || !inAllPlayers)
+            {
+                spawner._addedPlayers?.Remove(pid);
+                spawner.AddPlayer(player);
+                bc.AddActivePLayer(player);
+                Plugin.LogSource?.LogInfo(
+                    $"[FikaDownedCrawl] Re-registered player {player.Profile?.Nickname ?? pid} with BotSpawner/BotsController (wasDeleted={wasDeleted}, inAllPlayers={inAllPlayers})."
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogWarning($"[FikaDownedCrawl] EnsurePlayerVisibleToBots warning: {ex.Message}");
+        }
     }
 
     private static void OnNetworkManagerCreated(FikaNetworkManagerCreatedEvent e)
@@ -156,6 +252,7 @@ public static class DownedStateManager
         else
         {
             DownedByProfileId.TryRemove(profileId, out _);
+            EnteringDownedUntil.TryRemove(profileId, out _);
         }
     }
 
@@ -334,6 +431,7 @@ public static class DownedStateManager
             // Restore movement limit & clear downed tracking before triggering lethal kill
             player.MovementContext?.RemoveStateSpeedLimit(Player.ESpeedLimit.HealthCondition);
             WoundedPoseAnimator.ResetPlayer(player);
+            ClearEnteringDowned(player.ProfileId);
             SetPlayerDowned(player, false, broadcastNetwork: true);
 
             // Reset DeathFade / camera tilt cleanly
